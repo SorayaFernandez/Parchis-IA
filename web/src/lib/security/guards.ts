@@ -28,6 +28,12 @@ export async function guardAdvance(request: Request, gameId: string, limiter?: R
   );
 }
 
+/** POST /api/games/[id]/actions (jugador humano): por IP + partida (si el proveedor falla, se deja pasar). */
+export async function guardAction(request: Request, gameId: string, limiter?: RateLimiter): Promise<Response | null> {
+  const ip = getClientIdentity(request.headers).key;
+  return rateLimitResponse(await checkRateLimits([{ rule: rules().action, key: [ip, gameId] }], limiter));
+}
+
 /** Lecturas (GET /api/games/[id] y la página): límite suave por IP (si el proveedor falla, se deja pasar). */
 export async function checkRead(headers: Headers, limiter?: RateLimiter): Promise<Decision> {
   const ip = getClientIdentity(headers).key;

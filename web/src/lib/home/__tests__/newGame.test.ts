@@ -184,3 +184,36 @@ describe("volver a la portada (Next.js conserva el estado con <Activity>)", () =
     expect(listener).not.toHaveBeenCalled();
   });
 });
+
+describe("partida contra la IA (modo humano)", () => {
+  it("envía { mode: \"human\", color } a POST /api/games y navega a la partida", async () => {
+    for (const color of ["pink", "purple", "green", "blue"] as const) {
+      const { fetch, spy, pending } = deferredFetch();
+      const navigate = vi.fn();
+      const controller = new NewGameController({ fetch, navigate });
+      const done = controller.create({ mode: "human", color });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(pending[0].url).toBe("/api/games");
+      expect(pending[0].init).toMatchObject({ method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store" });
+      expect(JSON.parse(String(pending[0].init!.body))).toEqual({ mode: "human", color });
+      pending[0].resolve(created());
+      await done;
+      expect(navigate).toHaveBeenCalledWith(`/partida/${ID}`);
+    }
+  });
+
+  it("la partida entre personajes sigue enviando {}", async () => {
+    const { fetch, pending } = deferredFetch();
+    const controller = new NewGameController({ fetch, navigate: vi.fn() });
+    const done = controller.create();
+    expect(pending[0].init!.body).toBe("{}");
+    pending[0].resolve(created());
+    await done;
+  });
+
+  it("modo humano no disponible (503 human_mode_unavailable): mensaje comprensible, sin detalles", () => {
+    const outcome = interpretCreateResponse(503, { error: { code: "human_mode_unavailable" } });
+    expect(outcome).toEqual({ kind: "error", message: "Ahora mismo no se puede jugar contra la IA. Puedes ver una partida entre los cuatro personajes." });
+    expect(JSON.stringify(outcome)).not.toMatch(/GAME_SEAT_SECRET|secreto|cookie|asiento/i);
+  });
+});

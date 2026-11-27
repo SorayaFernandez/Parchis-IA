@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { applyAction, createGame, type GameState } from "@/lib/engine";
 import type { GameResponse } from "../api";
 import { CHARACTER_IDS } from "../characters";
-import { MAX_QUEUE, initLive, interpretAdvance, isCaughtUp, parseRealtimeRow, receive, retryDelay, takeDisplayStep } from "../live";
+import { MAX_QUEUE, initLive, interpretAdvance, interpretHumanAction, isCaughtUp, parseRealtimeRow, receive, retryDelay, takeDisplayStep } from "../live";
 
 const ID = "3f39156e-12ec-4bd0-86af-58a5ccf8cd66";
 
@@ -100,6 +100,8 @@ describe("datos recibidos", () => {
     expect(interpretAdvance(409, { error: { code: "version_conflict" } }, v1)).toEqual({ kind: "resync" });
     expect(interpretAdvance(409, { error: { code: "turn_in_progress" } }, v1)).toEqual({ kind: "wait" });
     expect(interpretAdvance(409, { error: { code: "lease_expired" } }, v1)).toEqual({ kind: "wait" });
+    expect(interpretAdvance(409, { error: { code: "awaiting_human" }, currentVersion: 1 }, v1)).toEqual({ kind: "awaiting_human", currentVersion: 1 });
+    expect(interpretAdvance(409, { error: { code: "awaiting_human" } }, v1)).toEqual({ kind: "awaiting_human" });
     expect(interpretAdvance(429, { error: { code: "rate_limited" } }, v1, "7")).toEqual({ kind: "retry", message: "Demasiadas peticiones; esperando…", delayMs: 7000 });
     expect(interpretAdvance(429, null, v1, null)).toMatchObject({ kind: "retry", delayMs: 5000 }); // sin Retry-After
     expect(interpretAdvance(429, null, v1, "99999")).toMatchObject({ delayMs: 5000 }); // valor absurdo: se ignora
@@ -111,5 +113,41 @@ describe("datos recibidos", () => {
 
   it("espera creciente entre reintentos (máx. 15 s)", () => {
     expect([1, 2, 3, 4, 5, 10].map(retryDelay)).toEqual([1000, 2000, 4000, 8000, 15000, 15000]);
+  });
+});
+
+describe("modelo en directo: respuesta de una acción humana", () => {
+  const [v1, v2] = versions(2);
+  const body = { id: ID, version: 2, status: "playing", winner: null, action: v2.lastAction, events: v2.lastEvents, state: v2.state };
+
+  it("200 → la misma nueva versión que /advance; un 200 ilegible pide ponerse al día", () => {
+    expect(interpretHumanAction(200, body, v1)).toEqual(interpretAdvance(200, body, v1));
+    expect(interpretHumanAction(200, { nada: 1 }, v1)).toMatchObject({ kind: "rejected", error: "unavailable", resync: true });
+  });
+
+  it("cada rechazo con su error, si hay que resincronizar y sus datos", () => {
+    const cases: [number, unknown, string | null, object][] = [
+      [422, { error: { code: "illegal_action" }, reason: "MUST_EXIT_HOME" }, null, { error: "illegal_action", resync: false, reason: "MUST_EXIT_HOME" }],
+      [422, { error: { code: "illegal_action" }, reason: 5 }, null, { error: "illegal_action", resync: false }],
+      [403, { error: { code: "no_seat" } }, null, { error: "no_seat", resync: false }],
+      [403, { error: { code: "forbidden_origin" } }, null, { error: "unavailable", resync: true }],
+      [409, { error: { code: "not_your_turn" }, currentVersion: 1 }, null, { error: "not_your_turn", resync: true }],
+      [409, { error: { code: "version_conflict" }, currentVersion: 3 }, null, { error: "conflict", resync: true }],
+      [409, { error: { code: "turn_in_progress" } }, null, { error: "conflict", resync: true }],
+      [409, { error: { code: "lease_expired" } }, null, { error: "conflict", resync: true }],
+      [409, { error: { code: "game_finished" }, currentVersion: 9 }, null, { error: "finished", resync: true }],
+      [429, null, "4", { error: "rate_limited", resync: false, retryAfterMs: 4000 }],
+      [429, null, null, { error: "rate_limited", retryAfterMs: 5000 }],
+      [404, null, null, { error: "stopped", resync: false }],
+      [503, { error: { code: "human_mode_unavailable" } }, null, { error: "unavailable", resync: true }],
+      [500, null, null, { error: "unavailable", resync: true }],
+      [400, null, null, { error: "unavailable", resync: true }],
+    ];
+    for (const [status, response, retryAfter, expected] of cases) {
+      const outcome = interpretHumanAction(status, response, v1, retryAfter);
+      expect(outcome, `${status} ${JSON.stringify(response)}`).toMatchObject({ kind: "rejected", ...expected });
+      if (outcome.kind === "rejected") expect(outcome.message.length).toBeGreaterThan(0);
+    }
+    expect(interpretHumanAction(422, { error: { code: "illegal_action" }, reason: 5 }, v1)).not.toHaveProperty("reason");
   });
 });

@@ -2,7 +2,10 @@ import { cn } from "@/lib/utils";
 
 export interface TurnLogEntry {
   id: number;
+  /** Texto para cualquiera (en tercera persona). */
   text: string;
+  /** Partida con jugador humano: el mismo evento contado a quien juega (en segunda persona), si es distinto. */
+  youText?: string;
 }
 
 interface TurnLogProps {

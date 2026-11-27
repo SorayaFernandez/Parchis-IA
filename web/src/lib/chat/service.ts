@@ -7,6 +7,7 @@
 // Nunca lanza. Sin dependencias de servidor (store, escritor, azar y token se inyectan).
 
 import type { GameEvent, GameState, PlayerId } from "@/lib/engine";
+import { getCharacter } from "@/lib/game/characters";
 import { GameEventSchema, GameStateSchema } from "@/lib/game/schemas";
 import { CHAT_LIMITS, CHAT_STORAGE } from "./config";
 import { gameLast, gameLeader, initialDirectorState, planChat, recordPublished, trackCaptures, type Random, type Utterance } from "./director";
@@ -227,6 +228,9 @@ async function writeUtterances(
   const results: { message: QueuedMessage; lineId?: string }[] = [];
   const seqOf = new Map<number, number>();
   for (const [index, utterance] of utterances.entries()) {
+    // Solo hablan los personajes (el director ya no planifica otra cosa; esto es una defensa): nunca se escribe ni
+    // se intenta guardar un mensaje del jugador humano, que `game_messages` rechazaría.
+    if (!getCharacter(utterance.speaker)) continue;
     if (utterance.replyTo !== null && !seqOf.has(utterance.replyTo)) continue;
     const replyToSeq = utterance.replyTo === null ? null : seqOf.get(utterance.replyTo)!;
     const request = {
@@ -277,6 +281,11 @@ const unlimitedLease = (): LeaseClock => ({ startedAt: 0, endsAt: Number.POSITIV
  */
 async function writeWithFallback(request: ChatWriteRequest, deps: ChatDeps, lease: LeaseClock): Promise<WrittenText | null> {
   if (deps.writer === deps.fallbackWriter) return deps.writer.write(request);
+  // Una intervención dirigida al jugador humano (modo «tú contra tres») la escribe siempre el escritor local: el
+  // prompt del LLM y sus validadores suponen que el rival es un personaje (nombre, género, apodos). Las
+  // intervenciones entre personajes de esa misma partida siguen pudiendo usar el LLM, como siempre.
+  const { rival } = request.utterance;
+  if (rival !== null && !getCharacter(rival)) return deps.fallbackWriter.write(request);
   const timeoutMs = Math.min(CHAT_LIMITS.writerTimeoutMs, lease.endsAt - CHAT_LIMITS.commitMarginMs - lease.now());
   if (timeoutMs < CHAT_LIMITS.minWriterMs) return deps.fallbackWriter.write(request);
   try {

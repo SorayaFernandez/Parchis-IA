@@ -93,6 +93,12 @@ export type AdvanceOutcome =
   /** Otro proceso tiene el turno o la reserva caducó: esperar y volver a intentar con la misma versión. */
   | { kind: "wait" }
   /**
+   * Le toca al jugador humano (409 awaiting_human): la IA no juega por él. No se vuelve a pedir el avance hasta
+   * que el estado conocido cambie de turno (acción humana confirmada, Realtime o GET). `currentVersion`: la del
+   * servidor, para saber si este navegador va por detrás.
+   */
+  | { kind: "awaiting_human"; currentVersion?: number }
+  /**
    * Fallo transitorio (red, 503, 500, respuesta no válida): reintentar con espera creciente.
    * Con 429, `delayMs` es la espera que indica el servidor (Retry-After).
    */
@@ -122,6 +128,9 @@ export function interpretAdvance(status: number, body: unknown, current: GameRes
     if (code === "version_conflict" || code === "game_finished") {
       return Number.isInteger(currentVersion) ? { kind: "resync", currentVersion: currentVersion as number } : { kind: "resync" };
     }
+    if (code === "awaiting_human") {
+      return Number.isInteger(currentVersion) ? { kind: "awaiting_human", currentVersion: currentVersion as number } : { kind: "awaiting_human" };
+    }
     return { kind: "wait" }; // turn_in_progress, lease_expired
   }
   if (status === 429) {
@@ -141,3 +150,67 @@ export function retryAfterMs(value: string | null | undefined): number | null {
 
 /** Espera antes del reintento nº `failures` (1, 2, 4, 8… s, máximo 15 s). */
 export const retryDelay = (failures: number) => Math.min(1000 * 2 ** Math.max(0, failures - 1), 15_000);
+
+// ─── Acciones del jugador humano (POST /api/games/[id]/actions) ──────────────
+
+/** Por qué no se ha aplicado una acción humana (para la interfaz; textos fijos, sin detalles internos). */
+export type HumanActionError =
+  /** El controlador no puede enviarla ahora (otra petición en curso, animación o versiones sin mostrar). */
+  | "busy"
+  /** No es el turno del humano en la versión que conoce este navegador (o la partida no tiene humano). */
+  | "not_your_turn"
+  /** El motor rechaza la jugada (`reason`: su código, p. ej. MUST_EXIT_HOME). */
+  | "illegal_action"
+  /** Este navegador no tiene el asiento de la partida (cookie ausente, caducada o de otra partida). */
+  | "no_seat"
+  /** La partida cambió por otro lado o hay otro proceso resolviendo el turno: se ha resincronizado. */
+  | "conflict"
+  /** La partida ha terminado. */
+  | "finished"
+  /** Demasiadas peticiones (`retryAfterMs`). */
+  | "rate_limited"
+  /** El servidor no puede atenderla (modo humano desactivado, base de datos, error inesperado). */
+  | "unavailable"
+  /** Sin respuesta (red): pudo aplicarse; se ha resincronizado. */
+  | "network"
+  /** El controlador se ha detenido (desmontado o partida no encontrada). */
+  | "stopped";
+
+export type HumanActionOutcome =
+  | { kind: "update"; game: GameResponse }
+  /** Rechazada. `resync`: la partida pudo cambiar (o aplicarse la acción): hay que ponerse al día con GET. */
+  | { kind: "rejected"; error: HumanActionError; message: string; resync: boolean; reason?: string; retryAfterMs?: number };
+
+/** Interpreta la respuesta de POST /api/games/[id]/actions (el 200 tiene la misma forma que /advance). */
+export function interpretHumanAction(status: number, body: unknown, current: GameResponse, retryAfter?: string | null): HumanActionOutcome {
+  const rejected = (error: HumanActionError, message: string, resync: boolean, extra: { reason?: string; retryAfterMs?: number } = {}): HumanActionOutcome => ({
+    kind: "rejected",
+    error,
+    message,
+    resync,
+    ...extra,
+  });
+  if (status === 200) {
+    const outcome = interpretAdvance(200, body, current);
+    // Un 200 ilegible pudo guardarse: ponerse al día.
+    return outcome.kind === "update" ? outcome : rejected("unavailable", "Respuesta no válida del servidor.", true);
+  }
+  const { error, reason } = (body ?? {}) as { error?: { code?: unknown }; reason?: unknown };
+  const code = error?.code;
+  if (status === 422 && code === "illegal_action") {
+    return rejected("illegal_action", "Esa jugada no está permitida ahora.", false, typeof reason === "string" ? { reason } : {});
+  }
+  if (status === 403 && code === "no_seat") return rejected("no_seat", "No juegas en esta partida.", false);
+  if (status === 409) {
+    if (code === "not_your_turn") return rejected("not_your_turn", "No es tu turno.", true);
+    if (code === "game_finished") return rejected("finished", "La partida ha terminado.", true);
+    return rejected("conflict", "La partida ha cambiado; actualizando…", true); // version_conflict, turn_in_progress, lease_expired
+  }
+  if (status === 429) {
+    return rejected("rate_limited", "Demasiadas peticiones; espera un momento.", false, { retryAfterMs: retryAfterMs(retryAfter) ?? 5000 });
+  }
+  if (status === 404) return rejected("stopped", "La partida ya no existe.", false);
+  // 400 (no debería: el cliente envía un cuerpo válido), 403 de origen, 503, 500…: la acción no se aplicó o
+  // pudo aplicarse (503 por red tras confirmar): ponerse al día por si acaso.
+  return rejected("unavailable", "No se ha podido enviar la jugada. Inténtalo de nuevo.", true);
+}

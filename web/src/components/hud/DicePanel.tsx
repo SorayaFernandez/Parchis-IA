@@ -1,5 +1,7 @@
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { COLOR_HEX } from "@/lib/board/geometry";
+import { HUMAN_ID } from "@/lib/game/match";
 import type { PlayerNames } from "@/lib/hud/events";
 import type { TurnInfo } from "@/lib/hud/summary";
 import { cn } from "@/lib/utils";
@@ -15,11 +17,30 @@ interface DicePanelProps {
   busy?: boolean;
   /** Más compacto desde `xl` (pantalla de partida en tres columnas). Por defecto, sin cambios. */
   compact?: boolean;
+  /** Controles del jugador humano (modo «tú contra tres»), debajo del texto del turno. */
+  children?: ReactNode;
+  /** Texto del turno en lugar del de la fase (el del jugador humano: «Tu turno: lanza el dado», «Enviando…»). */
+  phaseLabel?: string;
+  /** Quien mira es el jugador humano: su fase se cuenta en segunda persona («Puedes lanzar el dado»). */
+  you?: boolean;
   className?: string;
 }
 
-function phaseText(turn: TurnInfo, name: string): string {
+function phaseText(turn: TurnInfo, name: string, you: boolean): string {
   const { phase } = turn;
+  // El jugador humano, a quien juega, en segunda persona (nunca «Tú puede…»). A quien mira, con su nombre.
+  if (you && turn.playerId === HUMAN_ID) {
+    switch (phase.kind) {
+      case "roll":
+        return "Puedes lanzar el dado";
+      case "move":
+        return `Eliges ficha (${phase.movablePieces.length} posible${phase.movablePieces.length === 1 ? "" : "s"})`;
+      case "bonus":
+        return `Mueves +${phase.amount} por ${phase.reason === "capture" ? "captura" : "llegar a la meta"}`;
+      case "finished":
+        return "Partida terminada";
+    }
+  }
   switch (phase.kind) {
     case "roll":
       return `${name} puede lanzar el dado`;
@@ -33,7 +54,7 @@ function phaseText(turn: TurnInfo, name: string): string {
 }
 
 /** Panel del dado: valor, qué toca hacer en el turno, bonus y seises seguidos. */
-export function DicePanel({ turn, names, rollKey, onRoll, busy = false, compact = false, className }: DicePanelProps) {
+export function DicePanel({ turn, names, rollKey, onRoll, busy = false, compact = false, children, phaseLabel, you = false, className }: DicePanelProps) {
   const name = names[turn.playerId] ?? turn.playerId;
   const color = COLOR_HEX[turn.color];
   const { phase } = turn;
@@ -56,7 +77,7 @@ export function DicePanel({ turn, names, rollKey, onRoll, busy = false, compact 
         <p className="text-xs font-medium tracking-widest text-slate-400 uppercase">Turno</p>
         <p className="font-semibold leading-tight" aria-live="polite">
           <span className="mr-1.5 inline-block size-2.5 rounded-full align-middle" style={{ backgroundColor: color }} />
-          {phaseText(turn, name)}
+          {phaseLabel ?? phaseText(turn, name, you)}
         </p>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -92,6 +113,7 @@ export function DicePanel({ turn, names, rollKey, onRoll, busy = false, compact 
             {busy ? "Moviendo ficha…" : turn.canRoll ? "Lanzar dado" : "Esperando movimiento"}
           </Button>
         )}
+        {children}
       </div>
     </section>
   );

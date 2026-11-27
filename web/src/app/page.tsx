@@ -2,10 +2,12 @@ import Image from "next/image";
 import Link from "next/link";
 import { ParchisBoard } from "@/components/board/ParchisBoard";
 import { NewGameButton } from "@/components/home/NewGameButton";
+import { PlayVsAi } from "@/components/home/PlayVsAi";
 import { RivalCards } from "@/components/home/RivalCards";
 import { COLOR_HEX } from "@/lib/board/geometry";
 import { createDemoMatch } from "@/lib/board/demo";
 import { CHARACTERS } from "@/lib/game/characters";
+import { readSeatConfig } from "@/lib/game/seat";
 
 const colorOf = (id: string) => COLOR_HEX[CHARACTERS.find((c) => c.id === id)?.color ?? "pink"];
 const nameOf = (id: string) => CHARACTERS.find((c) => c.id === id)?.name ?? id;
@@ -43,6 +45,10 @@ const STEPS = [
  */
 export default async function Home() {
   const match = await createDemoMatch();
+  // ¿Está configurado el modo «tú contra tres» (GAME_SEAT_SECRET)? Solo el sí o el no: el secreto nunca sale del
+  // servidor. La portada es estática: se decide al compilar (en Vercel, las variables ya están; cambiarlas exige
+  // volver a desplegar). Si aun así no estuviera disponible, el servidor responde 503 y se muestra el aviso.
+  const humanModeEnabled = readSeatConfig(process.env).enabled;
   // Dos comentarios de esa partida, para enseñar el chat: el más reciente de Abuela Pilar y el de Brava.
   const bubbles = HOME_SPEAKERS.flatMap((id) => match.messages.findLast((m) => m.characterId === id) ?? []).map((m) => ({
     ...m,
@@ -99,6 +105,10 @@ export default async function Home() {
             </Link>
           </div>
 
+          <a href="#jugar" className="mt-5 text-base font-semibold text-slate-200 underline decoration-white/30 underline-offset-4 hover:decoration-white">
+            O juega tú contra tres de ellos
+          </a>
+
           <ul className="mt-6 flex flex-wrap justify-center gap-x-5 gap-y-2 text-sm text-slate-400 lg:justify-start">
             {["Partida en directo", "Conversaciones en el chat", "Sin registro"].map((item) => (
               <li key={item} className="flex items-center gap-2">
@@ -134,6 +144,20 @@ export default async function Home() {
             ))}
           </div>
         </figure>
+      </section>
+
+      {/* ── Jugar contra la IA: eliges color y juegas contra los otros tres personajes ── */}
+      <section aria-labelledby="jugar-titulo" id="jugar" className="mx-auto w-full max-w-5xl scroll-mt-6 px-4 py-16 sm:px-6 lg:py-20">
+        <div className="mb-8 text-center">
+          <h2 id="jugar-titulo" className="text-3xl font-bold tracking-tight sm:text-4xl">
+            Juega tú contra tres
+          </h2>
+          <p className="mx-auto mt-3 max-w-2xl text-slate-300">
+            Elige un color: tú juegas con esas fichas y el personaje de ese color se queda mirando. Sin registro: la partida es
+            solo tuya en este navegador.
+          </p>
+        </div>
+        <PlayVsAi enabled={humanModeEnabled} />
       </section>
 
       {/* ── Los cuatro rivales ── */}

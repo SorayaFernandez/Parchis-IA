@@ -9,14 +9,20 @@
 //   espera un poco más antes de pedir la siguiente (`followerDelayMs`); quien la ha avanzado con su
 //   propio 200 sigue a su ritmo. Y ante `turn_in_progress` (otro tiene el turno reservado) no se insiste:
 //   se espera la versión por Realtime (`turnGraceMs`) y, si no llega, se recupera con GET.
+// - Partidas con jugador humano: en su turno (según el estado de la última versión conocida) NUNCA se pide
+//   el avance de la IA; el controlador espera a que llegue una versión nueva (su acción confirmada con `act`,
+//   Realtime u otra pestaña, o un GET) y, si el turno pasa a la IA, sigue solo. Si el servidor responde
+//   `awaiting_human` (este navegador iba por detrás), se pone al día con GET en lugar de insistir.
 
 import type { TurnLogEntry } from "@/components/hud/TurnLog";
 import { describeEvent } from "@/lib/hud/events";
 import { GameResponseSchema, type GameResponse } from "./api";
-import { CHARACTER_NAMES } from "./characters";
+import { PLAYER_NAMES, SPECTATOR_NAMES, isHumanTurn } from "./match";
+import type { HumanIntent } from "./humanAction";
 import {
   initLive,
   interpretAdvance,
+  interpretHumanAction,
   isCaughtUp,
   parseRealtimeRow,
   receive,
@@ -24,6 +30,7 @@ import {
   retryDelay,
   takeDisplayStep,
   type DisplayStep,
+  type HumanActionError,
   type LiveModel,
 } from "./live";
 
@@ -90,7 +97,19 @@ export interface LiveView {
   lastRollVersion: number;
   /** Eventos de las últimas versiones mostradas, del más reciente al más antiguo. */
   log: TurnLogEntry[];
+  /**
+   * Partida humana: todo lo recibido está mostrado, la partida sigue y le toca al humano. Mientras, el
+   * controlador no pide avances; la interfaz puede ofrecer tirar o mover (con `act`).
+   */
+  awaitingHuman: boolean;
+  /** Hay una acción humana enviada esperando respuesta. */
+  acting: boolean;
 }
+
+/** Resultado de `act`: la versión nueva, o por qué no se ha aplicado (la interfaz decide qué mostrar). */
+export type HumanActResult =
+  | { ok: true; version: number }
+  | { ok: false; error: HumanActionError; message: string; reason?: string; retryAfterMs?: number };
 
 /**
  * Entradas de «Últimas jugadas» que se conservan en el navegador (solo para mostrarlas; no cambia qué se
@@ -117,6 +136,11 @@ export class LiveGameController {
   private graceTimer: unknown = null;
   /** Última versión que este espectador avanzó con un 200 propio (decide su ritmo: ver `followerDelayMs`). */
   private advancedVersion: number | null = null;
+  /**
+   * Versión en la que el servidor ha dicho `awaiting_human`. Hasta conocer una posterior no se vuelve a pedir el
+   * avance aunque el estado local diga otra cosa (así un estado local incoherente nunca provoca un bucle de POST).
+   */
+  private serverHumanVersion: number | null = null;
   private readonly pauseMs: number;
   private readonly waitMs: number;
   private readonly realtimeGraceMs: number;
@@ -142,7 +166,10 @@ export class LiveGameController {
       connection: initial.status === "finished" ? { kind: "finished" } : { kind: "connecting" },
       lastRollVersion: initial.lastAction?.type === "roll" ? initial.version : 0,
       log: describeVersion(initial),
+      awaitingHuman: false,
+      acting: false,
     };
+    this.view.awaitingHuman = this.isAwaitingHuman();
   }
 
   // ─── API para React (useSyncExternalStore) ────────────────────────────────
@@ -269,11 +296,27 @@ export class LiveGameController {
       this.awaitingVersion === null &&
       isCaughtUp(this.model) &&
       this.model.latest.status === "playing" &&
+      // Nunca se pide el avance de la IA en el turno del humano (según el estado local o según el servidor).
+      !isHumanTurn(this.model.latest.state) &&
+      !(this.serverHumanVersion !== null && this.model.latest.version <= this.serverHumanVersion) &&
       this.view.connection.kind !== "error"
     );
   }
 
+  /** Partida humana esperando al humano: todo mostrado, sin animación ni versión esperada, y le toca a él. */
+  private isAwaitingHuman() {
+    return (
+      this.view.animation === null &&
+      this.awaitingVersion === null &&
+      isCaughtUp(this.model) &&
+      this.model.latest.status === "playing" &&
+      isHumanTurn(this.model.latest.state)
+    );
+  }
+
   private schedule() {
+    // `awaitingHuman` también depende de la espera de una versión (`awaitingVersion`), que cambia sin `setView`.
+    if (this.view.awaitingHuman !== this.isAwaitingHuman()) this.setView({});
     if (this.timer !== null || !this.canAdvance()) return;
     // Quien avanzó la última versión sigue a su ritmo; quien la recibió de otro espectador cede la vez.
     const pace = this.advancedVersion === this.model.latest.version ? this.pauseMs : this.pauseMs + this.followerDelayMs;
@@ -351,6 +394,18 @@ export class LiveGameController {
           this.nextDelay = this.waitMs;
         }
         break;
+      case "awaiting_human": {
+        // El servidor dice que le toca al humano. Si el estado conocido ya lo dice, no hay nada que hacer:
+        // `canAdvance` no volverá a pedir avances hasta que cambie el turno. Si no (este navegador va por
+        // detrás o su estado no coincide), ponerse al día con GET en lugar de insistir con el POST.
+        this.failures = 0;
+        const target = outcome.currentVersion ?? current.version;
+        this.serverHumanVersion = Math.max(this.serverHumanVersion ?? 0, target);
+        const known = isHumanTurn(this.model.latest.state) && this.model.latest.version >= target;
+        // La versión del servidor manda: con la misma versión, su estado sustituye al local (no debería diferir).
+        if (!known) await this.resync({ replaceSameVersion: true });
+        break;
+      }
       case "retry":
         this.failures++;
         this.nextDelay = outcome.delayMs ?? retryDelay(this.failures);
@@ -365,8 +420,71 @@ export class LiveGameController {
     this.schedule();
   }
 
+  /**
+   * Envía una acción del jugador humano (tirar o mover) a POST /api/games/[id]/actions con la última versión
+   * conocida. Solo si le toca al humano y todo lo recibido está mostrado (`awaitingHuman`), sin otra petición
+   * en curso (comparte `inFlight` con el avance: nunca hay dos a la vez). El asiento viaja en la cookie.
+   * - 200: la versión nueva entra por el mismo camino que un avance (`accept`: animación, registro, chat) y,
+   *   si después le toca a la IA, el bucle de avance sigue solo; si vuelve a tocarle al humano, se detiene.
+   * - Rechazos que pueden dejar este navegador desfasado (409, 5xx, red: la acción pudo guardarse aunque se
+   *   perdiera la respuesta) → GET para ponerse al día. Nunca se reintenta la acción automáticamente.
+   */
+  async act(intent: HumanIntent): Promise<HumanActResult> {
+    if (this.stopped) return { ok: false, error: "stopped", message: "La partida no está activa." };
+    if (this.inFlight !== null || this.view.acting || this.view.animation !== null || this.awaitingVersion !== null || !isCaughtUp(this.model)) {
+      return { ok: false, error: "busy", message: "Espera a que termine la jugada en curso." };
+    }
+    if (this.model.latest.status !== "playing") return { ok: false, error: "finished", message: "La partida ha terminado." };
+    if (!isHumanTurn(this.model.latest.state)) return { ok: false, error: "not_your_turn", message: "No es tu turno." };
+
+    const current = this.model.latest;
+    const controller = new AbortController();
+    this.inFlight = controller;
+    this.setView({ acting: true });
+    let outcome;
+    try {
+      const response = await this.deps.fetch(`/api/games/${current.id}/actions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedVersion: current.version, action: intent }),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      const body: unknown = await response.json().catch(() => null);
+      outcome = interpretHumanAction(response.status, body, current, response.headers.get("Retry-After"));
+    } catch {
+      outcome = controller.signal.aborted
+        ? null
+        : ({ kind: "rejected", error: "network", message: "Sin conexión con el servidor.", resync: true } as const);
+    } finally {
+      if (this.inFlight === controller) this.inFlight = null;
+    }
+    if (this.stopped || outcome === null) return { ok: false, error: "stopped", message: "La partida no está activa." };
+    this.setView({ acting: false });
+
+    if (outcome.kind === "update") {
+      this.failures = 0;
+      // Como un 200 propio de /advance: este navegador lleva el ritmo de la siguiente versión.
+      this.advancedVersion = outcome.game.version;
+      this.accept(outcome.game);
+      return { ok: true, version: outcome.game.version };
+    }
+    if (outcome.error === "stopped") {
+      // 404: la partida ya no existe (como en /advance).
+      this.setView({ connection: { kind: "error", message: outcome.message } });
+      this.stop();
+    } else if (outcome.resync) {
+      await this.resync();
+    } else {
+      this.updateConnection();
+      this.schedule();
+    }
+    const { error, message, reason, retryAfterMs } = outcome;
+    return { ok: false, error, message, ...(reason ? { reason } : {}), ...(retryAfterMs ? { retryAfterMs } : {}) };
+  }
+
   /** Pide la última versión con GET (tras conflictos, reconexiones o al volver a la pestaña). */
-  private async resync() {
+  private async resync({ replaceSameVersion = false }: { replaceSameVersion?: boolean } = {}) {
     if (this.stopped) return;
     try {
       const response = await this.deps.fetch(`/api/games/${this.model.latest.id}`, { cache: "no-store" });
@@ -379,6 +497,7 @@ export class LiveGameController {
       const parsed = GameResponseSchema.safeParse(await response.json().catch(() => null));
       if (response.ok && parsed.success) {
         this.connectionRecovered();
+        if (replaceSameVersion) this.replaceSameVersion(parsed.data);
         this.accept(parsed.data);
       } else {
         this.failures++;
@@ -389,6 +508,17 @@ export class LiveGameController {
       if (!this.stopped) this.nextDelay = retryDelay(++this.failures);
     }
     this.schedule();
+  }
+
+  /**
+   * Sustituye el estado de la versión actual por el del servidor (misma versión, contenido distinto: solo tras un
+   * `awaiting_human` que el estado local no explica). Solo si todo está mostrado, sin animación: se ve sin animar.
+   */
+  private replaceSameVersion(game: GameResponse) {
+    if (game.id !== this.model.latest.id || game.version !== this.model.latest.version) return;
+    if (this.view.animation !== null || !isCaughtUp(this.model)) return;
+    this.model = { latest: game, display: game, queue: [] };
+    this.setView({ display: game, latest: game });
   }
 
   /**
@@ -443,15 +573,20 @@ export class LiveGameController {
 
   private setView(patch: Partial<LiveView>) {
     this.view = { ...this.view, ...patch };
+    this.view.awaitingHuman = this.isAwaitingHuman();
     for (const listener of this.listeners) listener();
   }
 }
 
-/** Eventos de una versión como entradas del registro (más reciente primero). */
+/**
+ * Eventos de una versión como entradas del registro (más reciente primero). `text`, para cualquiera (el jugador
+ * humano, como «Jugador»); `youText`, el mismo evento contado a quien juega («Has sacado un 3»), solo si es
+ * distinto. En las partidas entre personajes, como siempre (sin `youText`).
+ */
 function describeVersion(game: GameResponse): TurnLogEntry[] {
   return game.lastEvents
-    .map((event) => describeEvent(event, CHARACTER_NAMES))
-    .filter((text): text is string => text !== null)
+    .map((event) => ({ text: describeEvent(event, SPECTATOR_NAMES, { you: null }), youText: describeEvent(event, PLAYER_NAMES) }))
+    .filter((entry): entry is { text: string; youText: string } => entry.text !== null && entry.youText !== null)
     .reverse()
-    .map((text, i) => ({ id: game.version * 100 + i, text }));
+    .map(({ text, youText }, i) => ({ id: game.version * 100 + i, text, ...(youText !== text ? { youText } : {}) }));
 }

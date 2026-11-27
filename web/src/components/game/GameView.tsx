@@ -3,18 +3,19 @@ import { ChatPanel } from "@/components/hud/ChatPanel";
 import { DicePanel } from "@/components/hud/DicePanel";
 import { PlayersPanel } from "@/components/hud/PlayersPanel";
 import { TurnLog, type TurnLogEntry } from "@/components/hud/TurnLog";
-import { COLOR_HEX } from "@/lib/board/geometry";
+import { COLOR_HEX, COLOR_LABEL } from "@/lib/board/geometry";
 import type { ReactNode } from "react";
 import type { ChatMessage } from "@/lib/chat/schemas";
 import { getAvailableMoves, type GameAction, type GameState } from "@/lib/engine";
 import type { GameResponse } from "@/lib/game/api";
-import { CHARACTER_NAMES } from "@/lib/game/characters";
+import { HUMAN_ID, PLAYER_NAMES, SPECTATOR_NAMES, getHumanPlayer } from "@/lib/game/match";
 import { describeEvent } from "@/lib/hud/events";
 import type { Connection } from "@/lib/game/liveController";
 import { inDisplayOrder } from "@/lib/hud/displayOrder";
 import { getPlayerSummaries, getTurnInfo } from "@/lib/hud/summary";
 import { cn } from "@/lib/utils";
 import { FILL_PANEL, FILL_SCROLL, GAME_AREA, GAME_BOARD, GAME_GRID, LOG_LIST } from "./layout";
+import { PlayerControls, type PlayerControlsProps } from "./PlayerControls";
 
 // Se formatea en el servidor: zona horaria fija para que no dependa de dónde se ejecute.
 const dateFormat = new Intl.DateTimeFormat("es-ES", {
@@ -23,7 +24,10 @@ const dateFormat = new Intl.DateTimeFormat("es-ES", {
   timeZone: "Europe/Madrid",
 });
 
-const nameOf = (id: string) => CHARACTER_NAMES[id] ?? id;
+// Nombres según quien mira: a quien juega, el humano es «Tú» (`PLAYER_NAMES`); a quien solo mira, «Jugador»
+// (`SPECTATOR_NAMES`). Los personajes, por su nombre (en las partidas entre personajes, igual que siempre).
+type Names = Readonly<Record<string, string>>;
+const namesFor = (you: boolean): Names => (you ? PLAYER_NAMES : SPECTATOR_NAMES);
 
 function connectionText(connection: Connection): { text: string; tone: "ok" | "warn" | "error" } | null {
   switch (connection.kind) {
@@ -45,8 +49,24 @@ function connectionText(connection: Connection): { text: string; tone: "ok" | "w
 }
 
 /** Aviso superior: partida en curso (con el turno) o terminada (ganador y clasificación). */
-function GameStatusBanner({ game, connection, demo }: { game: GameResponse; connection?: Connection; demo: boolean }) {
+function GameStatusBanner({
+  game,
+  connection,
+  demo,
+  role,
+}: {
+  game: GameResponse;
+  connection?: Connection;
+  demo: boolean;
+  /** Partida con jugador humano: si quien mira juega o solo mira. */
+  role?: PlayerControlsProps["role"];
+}) {
   const { state } = game;
+  const humanColor = getHumanPlayer(state)?.color;
+  // Solo a quien juega se le habla de tú («Tu turno», «¡Has ganado!»).
+  const you = role === "player";
+  const names = namesFor(you);
+  const nameOf = (id: string) => names[id] ?? id;
 
   if (game.status === "finished") {
     return (
@@ -56,10 +76,16 @@ function GameStatusBanner({ game, connection, demo }: { game: GameResponse; conn
       >
         <p className="text-xs font-medium tracking-widest text-amber-300 uppercase">Partida terminada</p>
         <p className="mt-1 text-2xl font-bold">
-          Gana{" "}
-          <span style={{ color: COLOR_HEX[state.players.find((p) => p.id === game.winner)!.color] }}>
-            {nameOf(game.winner!)}
-          </span>
+          {you && game.winner === HUMAN_ID ? (
+            <span style={{ color: COLOR_HEX[state.players.find((p) => p.id === game.winner)!.color] }}>¡Has ganado!</span>
+          ) : (
+            <>
+              Gana{" "}
+              <span style={{ color: COLOR_HEX[state.players.find((p) => p.id === game.winner)!.color] }}>
+                {nameOf(game.winner!)}
+              </span>
+            </>
+          )}
         </p>
         <ol className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-sm text-slate-300">
           {state.ranking.map((id, i) => {
@@ -92,11 +118,33 @@ function GameStatusBanner({ game, connection, demo }: { game: GameResponse; conn
         En curso
       </span>
       <span className="text-sm text-slate-300">
-        Turno de{" "}
-        <span className="font-semibold" style={turnColor ? { color: COLOR_HEX[turnColor] } : undefined}>
-          {nameOf(state.turn)}
-        </span>
+        {you && state.turn === HUMAN_ID ? (
+          <span className="font-semibold" style={turnColor ? { color: COLOR_HEX[turnColor] } : undefined}>
+            Tu turno
+          </span>
+        ) : (
+          <>
+            Turno de{" "}
+            <span className="font-semibold" style={turnColor ? { color: COLOR_HEX[turnColor] } : undefined}>
+              {nameOf(state.turn)}
+            </span>
+          </>
+        )}
       </span>
+      {role && humanColor && (
+        <span className="text-xs text-slate-400">
+          {role === "player" ? (
+            <>
+              Juegas con{" "}
+              <span className="font-semibold" style={{ color: COLOR_HEX[humanColor] }}>
+                {COLOR_LABEL[humanColor]}
+              </span>
+            </>
+          ) : (
+            "Modo espectador"
+          )}
+        </span>
+      )}
       {status && (
         <span
           role="status"
@@ -115,13 +163,16 @@ function GameStatusBanner({ game, connection, demo }: { game: GameResponse; conn
   );
 }
 
-function describeAction(action: GameAction | null): string | null {
+function describeAction(action: GameAction | null, you: boolean): string | null {
   if (!action) return null;
+  const nameOf = (id: string) => namesFor(you)[id] ?? id;
   switch (action.type) {
     case "roll":
-      return `${nameOf(action.playerId)} tira el dado`;
+      return you && action.playerId === HUMAN_ID ? "Tiras el dado" : `${nameOf(action.playerId)} tira el dado`;
     case "move":
-      return `${nameOf(action.playerId)} mueve la ficha ${action.pieceIndex + 1}`;
+      return you && action.playerId === HUMAN_ID
+        ? `Mueves la ficha ${action.pieceIndex + 1}`
+        : `${nameOf(action.playerId)} mueve la ficha ${action.pieceIndex + 1}`;
     case "timeout":
       return "Turno agotado";
   }
@@ -177,6 +228,12 @@ export interface LiveBoardProps {
   connection?: Connection;
 }
 
+/** Partida con jugador humano (lo aporta LiveGame): controles del jugador y fichas que puede elegir. */
+export interface PlayerViewProps extends PlayerControlsProps {
+  /** Fichas propias que se pueden pulsar en el tablero ahora (las legales del motor). */
+  selectablePieces: readonly number[];
+}
+
 /**
  * Partida en modo espectador: estado (en curso / terminada), tablero con las posiciones reales,
  * dado y turno, jugadores, jugadas y datos de la partida.
@@ -188,6 +245,7 @@ export function GameView({
   chat,
   demo = false,
   controls,
+  player,
 }: {
   game: GameResponse;
   live?: LiveBoardProps;
@@ -197,14 +255,19 @@ export function GameView({
   demo?: boolean;
   /** Controles bajo el tablero (los de la demo). Sin ellos, todo es como siempre. */
   controls?: ReactNode;
+  /** Partida con jugador humano: quien mira juega (asiento válido) o solo mira. Sin él, todo es como siempre. */
+  player?: PlayerViewProps;
 }) {
   const { state } = game;
   const finished = game.status === "finished";
+  // Solo a quien juega (con su asiento) se le habla de tú; a quien mira, en tercera persona.
+  const you = player?.role === "player";
+  const names = namesFor(you);
 
   // Eventos de la última acción (es lo que guarda la partida), del más reciente al más antiguo.
-  const actionText = describeAction(game.lastAction);
+  const actionText = describeAction(game.lastAction, you);
   const log = game.lastEvents
-    .map((event) => describeEvent(event, CHARACTER_NAMES))
+    .map((event) => describeEvent(event, names, { you: you ? HUMAN_ID : null }))
     .filter((text): text is string => text !== null)
     .reverse()
     .map((text, i) => ({ id: i, text }));
@@ -214,7 +277,7 @@ export function GameView({
     // escritorio, cada bloque va a su zona de la rejilla (ver `layout.ts`).
     <div className={GAME_GRID}>
       <div className={GAME_AREA.banner}>
-        <GameStatusBanner game={game} connection={live?.connection} demo={demo} />
+        <GameStatusBanner game={game} connection={live?.connection} demo={demo} role={player?.role} />
       </div>
 
       <section aria-label="Tablero" className={cn(GAME_AREA.board, controls && "flex-col items-center gap-3")}>
@@ -232,20 +295,33 @@ export function GameView({
             highlightedPieces={finished || live?.animating ? [] : getAvailableMoves(state)}
             movingKey={live?.movingKey ?? null}
             transitionMs={live?.transitionMs}
+            selectablePieces={player?.selectablePieces}
+            selectablePlayerId={HUMAN_ID}
+            onSelectPiece={player?.role === "player" ? player.onSelectPiece : undefined}
           />
         </div>
         {controls && <div className="flex shrink-0 flex-wrap justify-center gap-2">{controls}</div>}
       </section>
 
       <aside aria-label="Turno, jugadores y jugadas" className={GAME_AREA.right}>
-        <DicePanel turn={getTurnInfo(state)} names={CHARACTER_NAMES} rollKey={live?.rollKey ?? 0} compact />
+        <DicePanel
+          turn={getTurnInfo(state)}
+          names={names}
+          rollKey={live?.rollKey ?? 0}
+          compact
+          you={you}
+          // A quien juega, lo que le toca («Tu turno: lanza el dado», «Enviando tu jugada…»); a quien mira, la fase.
+          phaseLabel={you ? player?.statusText : undefined}
+        >
+          {player && <PlayerControls {...player} />}
+        </DicePanel>
         {/* Orden visual (Chispa, Don Ernesto, Abuela Pilar, Brava); el del motor no cambia. */}
-        <PlayersPanel players={inDisplayOrder(getPlayerSummaries(state))} names={CHARACTER_NAMES} compact />
+        <PlayersPanel players={inDisplayOrder(getPlayerSummaries(state))} names={names} compact />
         <TurnLog
           title={live ? "Últimas jugadas" : "Última jugada"}
           description={actionText}
           emptyText="Todavía no se ha jugado ningún turno."
-          entries={live?.log ?? log}
+          entries={live ? live.log.map((e) => (you && e.youText ? { id: e.id, text: e.youText } : e)) : log}
           className={FILL_PANEL}
           listClassName={LOG_LIST}
         />
@@ -255,7 +331,7 @@ export function GameView({
         {chat && (
           <ChatPanel
             messages={chat}
-            names={CHARACTER_NAMES}
+            names={names}
             colors={Object.fromEntries(state.players.map((p) => [p.id, p.color]))}
             className={FILL_PANEL}
             scrollClassName={FILL_SCROLL}

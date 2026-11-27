@@ -36,6 +36,7 @@ describe("reglas", () => {
     expect(DEFAULT_RULES.create).toMatchObject({ limit: 5, windowSec: 600, failMode: "closed" });
     expect(DEFAULT_RULES.advanceGame).toMatchObject({ limit: 180, windowSec: 60, failMode: "open" });
     expect(DEFAULT_RULES.advanceIp).toMatchObject({ limit: 600, windowSec: 60, failMode: "open" });
+    expect(DEFAULT_RULES.action).toMatchObject({ limit: 120, windowSec: 60, failMode: "open" });
     expect(DEFAULT_RULES.read).toMatchObject({ limit: 120, windowSec: 60, failMode: "open" });
   });
 
@@ -45,6 +46,7 @@ describe("reglas", () => {
     expect(rules.create).toMatchObject({ limit: 10, windowSec: 300, failMode: "closed" });
     expect(rules.read).toEqual(DEFAULT_RULES.read);
     expect(rules.advanceGame).toEqual(DEFAULT_RULES.advanceGame);
+    expect(loadRules({ RATE_LIMIT_ACTION: "30/10" }).action).toMatchObject({ limit: 30, windowSec: 10, failMode: "open" });
   });
 });
 

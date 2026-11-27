@@ -106,6 +106,7 @@ describe("POST /api/games/[id]/advance", () => {
       [{ kind: "version_conflict", currentVersion: 9 }, 409, "version_conflict", 9],
       [{ kind: "turn_in_progress" }, 409, "turn_in_progress", undefined],
       [{ kind: "lease_expired" }, 409, "lease_expired", undefined],
+      [{ kind: "awaiting_human", version: 12 }, 409, "awaiting_human", 12],
     ];
     for (const [result, status, code, currentVersion] of cases) {
       advanceGame.mockResolvedValueOnce(result);

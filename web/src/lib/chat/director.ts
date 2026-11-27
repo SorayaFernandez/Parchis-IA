@@ -221,6 +221,14 @@ export function isChatCandidate(events: readonly GameEvent[], version: number): 
 const talk = (id: PlayerId) => getCharacter(id)?.chat.talkativeness ?? 0.5;
 
 /**
+ * Solo hablan los personajes del catálogo que juegan la partida. El jugador humano (modo «tú contra tres») nunca
+ * es hablante —no tiene frases ni cabe en `game_messages`, que solo admite personajes—, aunque sí puede ser el
+ * rival de una intervención. En las partidas entre personajes todos pueden hablar, así que nada cambia (tampoco el
+ * azar que se consume).
+ */
+const canSpeak = (id: PlayerId) => getCharacter(id) !== undefined;
+
+/**
  * Reparto de la palabra (2026-11-16). Cada personaje tiene una cuota orientativa de las intervenciones
  * espontáneas (`chat.share`: Brava, Don Ernesto y Chispa 27 %, Abuela Pilar 19 %). Cuando el director elige
  * entre varios candidatos, el peso de cada uno se multiplica por `balanceFactor`: sube si ha hablado menos
@@ -286,7 +294,9 @@ export function planChat(situation: ChatSituation, random: Random): { utterances
   const { version, events, state } = situation;
   const director = trackCaptures(situation.director, version, events);
   const players = state.players.map((p) => p.id);
-  const others = (id: PlayerId) => players.filter((p) => p !== id);
+  /** Quienes pueden hablar en esta partida: los personajes (en las partidas entre personajes, todos). */
+  const speakers = players.filter(canSpeak);
+  const others = (id: PlayerId) => speakers.filter((p) => p !== id);
   const budget = CHAT_LIMITS.maxMessagesPerGame - situation.messageCount;
   const done = (utterances: Utterance[]) => ({ utterances, director });
 
@@ -295,6 +305,16 @@ export function planChat(situation: ChatSituation, random: Random): { utterances
   if (victory) {
     if (budget <= 0) return done([]);
     const winner = victory.playerId;
+    if (!canSpeak(winner)) {
+      // Gana el jugador humano: no habla él, sino uno de los personajes, que le felicita (la victoria siempre
+      // tiene su comentario). Es el mensaje principal: no responde a nadie.
+      const congratulator = pick(others(winner), talk, random);
+      return done(
+        congratulator
+          ? [{ speaker: congratulator, kind: "victory_reply", trigger: "victory", rival: winner, replyTo: null, important: true }]
+          : [],
+      );
+    }
     const utterances: Utterance[] = [
       { speaker: winner, kind: "victory_win", trigger: "victory", rival: null, replyTo: null, important: true },
     ];
@@ -314,7 +334,8 @@ export function planChat(situation: ChatSituation, random: Random): { utterances
   const bypass = events.some((e) => e.type === "game_finished");
   const sinceLast = director.lastMessageVersion === null ? Infinity : version - director.lastMessageVersion;
   if (!bypass && sinceLast < CHAT_LIMITS.globalCooldown) return done([]);
-  const balance = (id: PlayerId) => balanceFactor(director, players, id, version);
+  // El reparto de la palabra, solo entre quienes pueden hablar (el humano no tiene cuota).
+  const balance = (id: PlayerId) => balanceFactor(director, speakers, id, version);
   const rested = (id: PlayerId) => {
     const last = director.lastSpokeAt[id];
     return bypass || last === undefined || version - last >= CHAT_LIMITS.characterCooldown;
@@ -326,7 +347,7 @@ export function planChat(situation: ChatSituation, random: Random): { utterances
   // candidatos (en una captura entre Don Ernesto y Brava, él hablaba un 13 % de las veces y ella un 29 %).
   // Ahora la probabilidad de que alguien comente es la del más dispuesto, y después se elige quién.
   const choose = (trigger: ChatTrigger, triggerChance: number, candidates: Candidate[], important: boolean) => {
-    const ready = candidates.filter((c) => rested(c.speaker) && c.weight > 0);
+    const ready = candidates.filter((c) => canSpeak(c.speaker) && rested(c.speaker) && c.weight > 0);
     const willing = Math.max(0, ...ready.map((c) => talk(c.speaker)));
     if (ready.length === 0 || !chance(triggerChance * willing, random)) return null;
     // Quién habla: su peso por el reparto de la palabra (ver `balanceFactor`). La réplica, no.
@@ -338,6 +359,7 @@ export function planChat(situation: ChatSituation, random: Random): { utterances
     const reply = main.reply;
     if (
       reply &&
+      canSpeak(reply.speaker) &&
       reply.speaker !== main.speaker &&
       available >= 2 &&
       rested(reply.speaker) &&

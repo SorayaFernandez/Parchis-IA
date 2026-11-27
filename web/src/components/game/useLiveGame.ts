@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { buildAnimation } from "@/lib/board/animation";
 import type { GameResponse } from "@/lib/game/api";
+import type { HumanIntent } from "@/lib/game/humanAction";
 import { LiveGameController } from "@/lib/game/liveController";
 import { useBoardAnimation, usePrefersReducedMotion } from "@/components/board/useBoardAnimation";
 import { subscribeToGame } from "./realtime";
@@ -74,5 +75,9 @@ export function useLiveGame(initial: GameResponse) {
     }
   }, [animating, controller]);
 
-  return { view, frame };
+  // Acción del jugador humano (modo «tú contra tres»): la envía el controlador, que garantiza una a la vez.
+  const act = useCallback((intent: HumanIntent) => controller.act(intent), [controller]);
+  const currentVersion = useCallback(() => controller.getSnapshot().latest.version, [controller]);
+
+  return { view, frame, act, currentVersion, visible };
 }

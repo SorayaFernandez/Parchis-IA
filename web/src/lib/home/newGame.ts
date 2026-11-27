@@ -1,6 +1,8 @@
 // "Nueva partida" en la portada (sin React; fetch y navegación inyectados).
 // Crea una partida real con POST /api/games y, si va bien, navega a /partida/[id]. Una sola
 // petición a la vez: mientras se crea (y mientras se navega) los clics se ignoran.
+// Sin cuerpo (`{}`), la partida de los cuatro personajes (como siempre); con `{ mode: "human", color }`, la del
+// jugador humano contra los otros tres (el servidor valida el color y emite la cookie del asiento).
 
 import { z } from "zod";
 import { retryAfterMs } from "@/lib/game/live";
@@ -25,6 +27,9 @@ export function interpretCreateResponse(status: number, body: unknown, retryAfte
     return { kind: "error", message: `Se han creado muchas partidas seguidas. Espera ${wait} y vuelve a intentarlo.` };
   }
   if (status === 503) {
+    if ((body as { error?: { code?: unknown } } | null)?.error?.code === "human_mode_unavailable") {
+      return { kind: "error", message: "Ahora mismo no se puede jugar contra la IA. Puedes ver una partida entre los cuatro personajes." };
+    }
     return { kind: "error", message: "El servicio de partidas no está disponible ahora mismo. Inténtalo en unos segundos." };
   }
   return { kind: "error", message: "No se ha podido crear la partida. Inténtalo de nuevo." };
@@ -57,8 +62,11 @@ export class NewGameController {
 
   getSnapshot = () => this.state;
 
-  /** Crea la partida y navega a ella. Si ya hay una creación en curso, no hace nada. */
-  async create(): Promise<void> {
+  /**
+   * Crea la partida y navega a ella. Si ya hay una creación en curso, no hace nada. `body`: `{}` (los cuatro
+   * personajes) o `{ mode: "human", color }` (jugar contra los otros tres).
+   */
+  async create(body: Readonly<Record<string, unknown>> = {}): Promise<void> {
     if (this.state.kind === "creating") return;
     const generation = this.generation;
     this.set({ kind: "creating" });
@@ -67,7 +75,7 @@ export class NewGameController {
       const response = await this.deps.fetch("/api/games", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify(body),
         cache: "no-store",
       });
       outcome = interpretCreateResponse(response.status, await response.json().catch(() => null), response.headers.get("Retry-After"));

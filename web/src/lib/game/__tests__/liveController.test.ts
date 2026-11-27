@@ -2,14 +2,16 @@
 // repositorio en memoria (reproduce el trigger), Realtime que difunde cada cambio y reloj falso.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyAction, createGame } from "@/lib/engine";
+import { applyAction, createGame, type GameState } from "@/lib/engine";
 import { advanceGame } from "../advance";
+import { humanAct, type HumanIntent } from "../humanAction";
 import { decideAction } from "../ai";
 import { toGameResponse, type GameResponse } from "../api";
 import { CHARACTER_IDS } from "../characters";
 import { LOG_SIZE, LiveGameController, type LiveOptions, type RealtimeHandlers, type RealtimeStatus } from "../liveController";
 import type { StoredGame } from "../schemas";
 import { createMemoryRepository } from "./memoryRepository";
+import { HUMAN_ID, canHumanRoll, createHumanMatch, humanMovablePieces, isHumanTurn } from "../match";
 
 function toRow(game: StoredGame, lockToken: string | null = null) {
   return {
@@ -27,6 +29,8 @@ interface WorldOptions {
   realtimeMs?: number;
   /** Reloj de la "BD" = reloj falso de Vitest (para que las reservas de 20 s caduquen de verdad). */
   realClock?: boolean;
+  /** Estado inicial (por defecto, los cuatro personajes). Para el modo humano: `createHumanMatch(color)`. */
+  state?: GameState;
 }
 
 /** Respuesta recibida por un espectador (para medir los 409). */
@@ -40,7 +44,7 @@ interface Logged {
 
 async function createWorld(opts: WorldOptions = {}) {
   const memory = createMemoryRepository(opts.realClock ? { get now() { return Date.now(); } } : undefined);
-  const created = await memory.repository.create(createGame([...CHARACTER_IDS]));
+  const created = await memory.repository.create(opts.state ?? createGame([...CHARACTER_IDS]));
   const id = created.id;
   const subscribers = new Set<RealtimeHandlers>();
   const requests: string[] = [];
@@ -51,6 +55,12 @@ async function createWorld(opts: WorldOptions = {}) {
   let realtimeEnabled = true;
   /** Si > 0: las siguientes N peticiones de avance reciben 429 con Retry-After: 3. */
   let rateLimited = 0;
+  /** Dado de las acciones humanas (controlable desde la prueba); por defecto, el mismo generador. */
+  let humanDie: (() => number) | null = null;
+  /** Respuesta forzada para la próxima acción humana (sin tocar la BD), o "drop": se aplica y se pierde la respuesta. */
+  let nextAction: Response | "drop" | null = null;
+  /** Retraso del servidor al responder una acción humana (tras confirmarla). */
+  let actionMs = 0;
 
   // Realtime: difunde cada fila tras una reserva (misma versión) o una confirmación.
   const broadcast = async () => {
@@ -99,6 +109,27 @@ async function createWorld(opts: WorldOptions = {}) {
       if (result.kind === "advanced") {
         const g = result.game;
         return Response.json({ id: g.id, version: g.version, status: g.status, winner: g.winner, action: result.action, events: result.events, state: g.state });
+      }
+      if (result.kind === "not_found") return Response.json({ error: { code: "not_found" } }, { status: 404 });
+      const currentVersion = "currentVersion" in result ? result.currentVersion : "version" in result ? result.version : undefined;
+      return Response.json({ error: { code: result.kind }, currentVersion }, { status: 409 });
+    }
+    if (method === "POST" && url === `/api/games/${id}/actions`) {
+      // Como el endpoint real (fase 2), sin la cookie: aquí se prueba el controlador, no el asiento.
+      const forced = nextAction;
+      nextAction = null;
+      if (forced instanceof Response) return forced;
+      const { expectedVersion, action } = JSON.parse(String(init!.body)) as { expectedVersion: number; action: HumanIntent };
+      const result = await humanAct(id, expectedVersion, action, { repository, rollDie: humanDie ?? rollDie, newToken: () => `h${++tokens}` });
+      if (actionMs) await new Promise((resolve) => setTimeout(resolve, actionMs));
+      if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+      if (forced === "drop") throw new TypeError("fetch failed"); // confirmada, pero la respuesta se pierde
+      if (result.kind === "advanced") {
+        const g = result.game;
+        return Response.json({ id: g.id, version: g.version, status: g.status, winner: g.winner, action: result.action, events: result.events, state: g.state });
+      }
+      if (result.kind === "illegal_action") {
+        return Response.json({ error: { code: "illegal_action" }, reason: result.reason, currentVersion: result.version }, { status: 422 });
       }
       if (result.kind === "not_found") return Response.json({ error: { code: "not_found" } }, { status: 404 });
       const currentVersion = "currentVersion" in result ? result.currentVersion : "version" in result ? result.version : undefined;
@@ -158,6 +189,12 @@ async function createWorld(opts: WorldOptions = {}) {
     setOffline: (v: boolean) => (offline = v),
     setRealtime: (v: boolean) => (realtimeEnabled = v),
     setRateLimited: (n: number) => (rateLimited = n),
+    setHumanDie: (die: (() => number) | null) => (humanDie = die),
+    setNextAction: (response: Response | "drop" | null) => (nextAction = response),
+    setActionMs: (ms: number) => (actionMs = ms),
+    /** Acción humana hecha desde «otra pestaña» (directamente en el servidor; llega por Realtime). */
+    serverAct: (intent: HumanIntent, die = () => 5) =>
+      humanAct(id, memory.rows.get(id)!.game.version, intent, { repository, rollDie: die, newToken: () => `o${++tokens}` }),
     emitStatus: (status: RealtimeStatus) => subscribers.forEach((s) => s.onStatus(status)),
   };
 }
@@ -652,5 +689,310 @@ describe("LiveGameController: varios espectadores de la misma partida", () => {
       expect(stays.controller.getSnapshot().display.version).toBe(world.serverVersion());
       stays.controller.stop();
     }
+  });
+});
+
+describe("LiveGameController: partidas con jugador humano", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const advancePosts = (world: Awaited<ReturnType<typeof createWorld>>) => world.requests.filter((r) => r === `POST /api/games/${world.id}/advance`).length;
+  const actionPosts = (world: Awaited<ReturnType<typeof createWorld>>) => world.requests.filter((r) => r === `POST /api/games/${world.id}/actions`).length;
+
+  /** Espectador que además registra cada versión mostrada (para comprobar que nunca retrocede). */
+  function player(world: Awaited<ReturnType<typeof createWorld>>, initial?: GameResponse, options?: LiveOptions) {
+    const spectator = world.spectator(initial, { options });
+    const shown: number[] = [];
+    spectator.controller.subscribe(() => shown.push(spectator.controller.getSnapshot().display.version));
+    return { ...spectator, shown };
+  }
+  const nonDecreasing = (xs: number[]) => xs.every((x, i) => i === 0 || x >= xs[i - 1]);
+  /** Lo que haría la interfaz en el turno del humano: tirar si puede; si no, mover la última ficha movible. */
+  const humanIntent = (state: GameState): HumanIntent =>
+    canHumanRoll(state) ? { type: "roll" } : { type: "move", pieceIndex: humanMovablePieces(state).at(-1)! };
+
+  it("partida IA contra IA: igual que siempre (nunca espera al humano ni llama a /actions)", async () => {
+    const world = await createWorld();
+    const { controller } = world.spectator();
+    let everAwaiting = false;
+    controller.subscribe(() => (everAwaiting ||= controller.getSnapshot().awaitingHuman));
+    controller.start();
+    await runUntil(() => world.serverVersion() >= 60);
+    controller.stop();
+    expect(everAwaiting).toBe(false);
+    expect(actionPosts(world)).toBe(0);
+    // El registro, como siempre: un solo texto por evento (sin versión para el jugador humano).
+    const log = controller.getSnapshot().log;
+    expect(log.length).toBeGreaterThan(0);
+    expect(log.every((e) => e.youText === undefined)).toBe(true);
+    expect(world.responses.some((r) => r.code === "awaiting_human")).toBe(false);
+    expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "stopped" });
+  });
+
+  it("turno del humano: no pide /advance (ni periódicamente) y queda esperando su acción", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") }); // empieza el humano
+    const { controller } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(advancePosts(world)).toBe(0);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    expect(controller.getSnapshot().connection.kind).toBe("live");
+    expect(world.serverVersion()).toBe(1);
+    controller.stop();
+  });
+
+  it("409 awaiting_human (estado local desfasado): se pone al día con GET una vez y deja de pedir avances", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const real = toGameResponse(world.memory.rows.get(world.id)!.game);
+    // Copia local que (erróneamente) cree que le toca a la IA en la misma versión.
+    const stale: GameResponse = { ...real, state: { ...real.state, turn: real.state.players.find((p) => p.color === "blue")!.id } };
+    world.setRealtime(false);
+    const { controller } = player(world, stale);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(world.responses.filter((r) => r.code === "awaiting_human")).toHaveLength(1);
+    expect(advancePosts(world)).toBe(1);
+    expect(controller.getSnapshot().display.state.turn).toBe(HUMAN_ID);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    controller.stop();
+  });
+
+  it("acción humana confirmada: nueva versión animada y registrada; si le toca a la IA, sigue sola", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller, steps } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setHumanDie(() => 3); // sin fichas que mover: pasa el turno a la IA
+    const result = await controller.act({ type: "roll" });
+    expect(result).toEqual({ ok: true, version: 2 });
+    expect(steps[0]).toEqual({ kind: "animate", version: 2 });
+    // El registro guarda el texto para cualquiera y, aparte, el que ve quien juega.
+    expect(controller.getSnapshot().log.some((e) => e.text === "Jugador saca un 3" && e.youText === "Has sacado un 3")).toBe(true);
+    await runUntil(() => world.serverVersion() >= 4);
+    expect(advancePosts(world)).toBeGreaterThan(0);
+    controller.stop();
+  });
+
+  it("con un 6 vuelve a tocarle al humano: se detiene otra vez sin pedir avances", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setHumanDie(() => 5);
+    expect((await controller.act({ type: "roll" })).ok).toBe(true); // un 5: sacar ficha
+    await vi.advanceTimersByTimeAsync(100);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    expect((await controller.act({ type: "move", pieceIndex: 0 })).ok).toBe(true); // el 5 no repite: turno de la IA
+    await runUntil(() => isHumanTurn(world.memory.rows.get(world.id)!.game.state) && controller.getSnapshot().awaitingHuman);
+    world.setHumanDie(() => 6);
+    expect((await controller.act({ type: "roll" })).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    const state = controller.getSnapshot().display.state;
+    expect(state.turn).toBe(HUMAN_ID);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    const before = advancePosts(world);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(advancePosts(world)).toBe(before);
+    controller.stop();
+  });
+
+  it.each(["pink", "blue"] as const)("partida completa con el humano (%s): versiones en orden, una acción por versión y fin sin más peticiones", async (color) => {
+    const world = await createWorld({ state: createHumanMatch(color) });
+    const { controller, steps, shown } = player(world);
+    controller.start();
+    let acted = 0;
+    for (let t = 0; t < 2_000_000 && world.memory.rows.get(world.id)!.game.status === "playing"; t += 50) {
+      const view = controller.getSnapshot();
+      if (view.awaitingHuman) {
+        const result = await controller.act(humanIntent(view.latest.state));
+        expect(result.ok).toBe(true);
+        acted++;
+      }
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    await runUntil(() => controller.getSnapshot().connection.kind === "finished");
+    await vi.advanceTimersByTimeAsync(100);
+    const final = world.serverVersion();
+    expect(world.memory.rows.get(world.id)!.game.status).toBe("finished");
+    expect(steps.map((s) => s.version)).toEqual(Array.from({ length: final - 1 }, (_, i) => i + 2));
+    expect(nonDecreasing(shown)).toBe(true);
+    const ok200 = world.responses.filter((r) => r.method === "POST" && r.status === 200).length;
+    expect(ok200).toBe(final - 1); // cada versión, una sola acción (IA o humana)
+    expect(acted).toBe(actionPosts(world));
+    expect(world.responses.some((r) => r.code === "awaiting_human")).toBe(false); // nunca se pidió en su turno
+    // Terminada: ninguna petición más.
+    const requests = world.requests.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(world.requests.length).toBe(requests);
+    expect(world.subscribers.size).toBe(0);
+  });
+
+  it("Realtime durante la espera: otra pestaña actúa; se anima su versión y, si le toca a la IA, se reanuda", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller, steps } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    // Las reservas y liberaciones (misma versión) que difunde Realtime no reanudan nada.
+    await world.repository.claim(world.id, 1, "otra-pestaña");
+    await world.memory.repository.release(world.id, "otra-pestaña");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(advancePosts(world)).toBe(0);
+
+    const other = await world.serverAct({ type: "roll" }, () => 2); // sin movimientos: turno de la IA
+    expect(other.kind).toBe("advanced");
+    await runUntil(() => world.serverVersion() >= 4);
+    expect(steps[0]).toEqual({ kind: "animate", version: 2 });
+    expect(actionPosts(world)).toBe(0);
+    controller.stop();
+  });
+
+  it("Realtime caído durante la espera: al volver a la pestaña se reconcilia con GET y se reanuda", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    world.setRealtime(false);
+    controller.setVisible(false);
+    await world.serverAct({ type: "roll" }, () => 2);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(controller.getSnapshot().display.version).toBe(1);
+    controller.setVisible(true); // GET al volver
+    await runUntil(() => controller.getSnapshot().display.version >= 3);
+    expect(advancePosts(world)).toBeGreaterThan(0);
+    controller.stop();
+  });
+
+  it("sin acciones dobles: una segunda act a la vez es «busy» y solo hay un POST; fuera de turno no se envía", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setActionMs(200);
+    world.setHumanDie(() => 5); // sigue siendo su turno (sacar ficha): la IA no avanza entretanto
+    const first = controller.act({ type: "roll" });
+    expect(controller.getSnapshot().acting).toBe(true);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "busy" });
+    await vi.advanceTimersByTimeAsync(300);
+    expect((await first).ok).toBe(true);
+    expect(actionPosts(world)).toBe(1);
+    expect(world.serverVersion()).toBe(2);
+
+    const blue = await createWorld({ state: createHumanMatch("blue") }); // empieza la IA
+    const { controller: c2 } = player(blue);
+    expect(await c2.act({ type: "roll" })).toMatchObject({ ok: false, error: "stopped" }); // sin start
+    c2.start();
+    expect(await c2.act({ type: "roll" })).toMatchObject({ ok: false, error: "not_your_turn" });
+    expect(actionPosts(blue)).toBe(0);
+    c2.stop();
+    controller.stop();
+  });
+
+  it("dos pestañas del humano actúan a la vez sobre la misma versión: una se aplica, la otra se pone al día", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const a = player(world);
+    const b = player(world);
+    a.controller.start();
+    b.controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setHumanDie(() => 5);
+    const [ra, rb] = await Promise.all([a.controller.act({ type: "roll" }), b.controller.act({ type: "roll" })]);
+    expect([ra.ok, rb.ok].filter(Boolean)).toHaveLength(1);
+    expect((ra.ok ? rb : ra)).toMatchObject({ ok: false, error: "conflict" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(world.serverVersion()).toBe(2);
+    for (const { controller, shown } of [a, b]) {
+      expect(controller.getSnapshot().display.version).toBe(2);
+      expect(nonDecreasing(shown)).toBe(true);
+      controller.stop();
+    }
+  });
+
+  it("respuesta perdida tras confirmar: no se repite la acción; GET trae la versión nueva", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller, shown } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setRealtime(false);
+    world.setNextAction("drop");
+    expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "network" });
+    expect(world.serverVersion()).toBe(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(controller.getSnapshot().display.version).toBe(2);
+    expect(actionPosts(world)).toBe(1);
+    expect(nonDecreasing(shown)).toBe(true);
+    controller.stop();
+  });
+
+  it("respuesta 200 que llega después de que Realtime ya entregara versiones posteriores: no retrocede", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink"), realtimeMs: 1 });
+    const { controller, shown } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setHumanDie(() => 3); // turno de la IA después
+    world.setActionMs(5000); // la respuesta tarda: entretanto, Realtime trae v2 y la IA avanza (otra pestaña)
+    const pending = controller.act({ type: "roll" });
+    await vi.advanceTimersByTimeAsync(50);
+    const other = world.spectator(undefined, {});
+    other.controller.start();
+    await runUntil(() => world.serverVersion() >= 4, 4000);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect((await pending).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(nonDecreasing(shown)).toBe(true);
+    expect(controller.getSnapshot().display.version).toBeGreaterThanOrEqual(4);
+    controller.stop();
+    other.controller.stop();
+  });
+
+  it("rechazos: jugada ilegal sin resincronizar y sigue esperando; sin asiento; 429 con su espera; 503 y 409 se ponen al día", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    const getsBefore = gets(world.responses);
+
+    expect(await controller.act({ type: "move", pieceIndex: 0 })).toEqual({
+      ok: false, error: "illegal_action", message: "Esa jugada no está permitida ahora.", reason: "ROLL_FIRST",
+    });
+    expect(gets(world.responses)).toBe(getsBefore);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+
+    world.setNextAction(Response.json({ error: { code: "no_seat" } }, { status: 403 }));
+    expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "no_seat" });
+    world.setNextAction(Response.json({ error: { code: "rate_limited" } }, { status: 429, headers: { "Retry-After": "4" } }));
+    expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "rate_limited", retryAfterMs: 4000 });
+    expect(gets(world.responses)).toBe(getsBefore);
+
+    world.setNextAction(Response.json({ error: { code: "storage_unavailable" } }, { status: 503 }));
+    expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "unavailable" });
+    world.setNextAction(Response.json({ error: { code: "not_your_turn" }, currentVersion: 1 }, { status: 409 }));
+    expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "not_your_turn" });
+    expect(gets(world.responses)).toBe(getsBefore + 2);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    expect(world.serverVersion()).toBe(1);
+    expect(advancePosts(world)).toBe(0);
+    controller.stop();
+  });
+
+  it("stop() durante una acción en vuelo: se cancela, no cambia la vista ni hace más peticiones", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller, steps } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setActionMs(1000);
+    const pending = controller.act({ type: "roll" });
+    await vi.advanceTimersByTimeAsync(10);
+    controller.stop();
+    // (La acción ya se había confirmado en el servidor y Realtime pudo entregarla antes de stop(); da igual.)
+    const requests = world.requests.length;
+    const shownSteps = steps.length;
+    const view = controller.getSnapshot();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await pending).toMatchObject({ ok: false, error: "stopped" });
+    expect(world.requests.length).toBe(requests);
+    expect(steps).toHaveLength(shownSteps);
+    expect(controller.getSnapshot()).toBe(view); // la respuesta cancelada no toca la vista
+    expect(world.subscribers.size).toBe(0);
   });
 });

@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 
 // El botón usa el router de la app; fuera de Next se simula.
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => {} }) }));
+// La portada lee en el servidor si el modo «tú contra tres» está configurado (seat.ts es `server-only`).
+vi.mock("server-only", () => ({}));
 
 const { NewGameButton, NewGameButtonView } = await import("../NewGameButton");
 const { default: Home } = await import("@/app/page");
@@ -40,8 +42,12 @@ describe("portada", () => {
     expect(html).toMatch(/<button[^>]*>Nueva partida<\/button>/);
     expect(html).toContain('href="/tablero"');
     expect(html).toContain("Ver una partida de demostración");
-    // Sin registro, login ni participación humana (el «Sin registro» informa de que no hace falta).
-    expect(html).not.toMatch(/iniciar sesión|registrarse|login|<input/i);
+    // Sin registro ni login (el «Sin registro» informa de que no hace falta). Los únicos campos son los cuatro
+    // colores para jugar contra la IA: ni nombres, ni correos, ni contraseñas.
+    expect(html).not.toMatch(/iniciar sesión|registrarse|login|password|contraseña/i);
+    const inputs = [...html.matchAll(/<input[^>]*>/g)].map((m) => m[0]);
+    expect(inputs).toHaveLength(4);
+    for (const input of inputs) expect(input).toContain('type="radio"');
   });
 
   it("presenta un juego terminado: sin «En construcción», con los cuatro personajes y solo enlaces que funcionan", async () => {
@@ -53,7 +59,9 @@ describe("portada", () => {
     // Las dos llamadas a la acción, arriba y al final: la partida real (botón) y la demostración (/tablero).
     expect(html.match(/<button[^>]*>Nueva partida<\/button>/g)).toHaveLength(2);
     const hrefs = [...html.matchAll(/<a [^>]*href="([^"]+)"/g)].map((m) => m[1]);
-    expect(new Set(hrefs)).toEqual(new Set(["/tablero"]));
+    // La demostración y el atajo a «Juega tú contra tres» (#jugar, en la misma página).
+    expect(new Set(hrefs)).toEqual(new Set(["/tablero", "#jugar"]));
+    expect(html).toContain('id="jugar"');
     // El tablero real con fichas de una partida a mitad de juego.
     expect(html).toContain('aria-label="Tablero de Parchís"');
     expect(html.match(/<title>Ficha /g)).toHaveLength(16);

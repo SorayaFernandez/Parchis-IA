@@ -1,19 +1,22 @@
 // Avance de una partida: aplica UNA acción (tirar o mover) del jugador en turno.
-// Protocolo (ver SQL de `public.games` y su trigger `games_guard`):
+// Protocolo común (`runTurn`; ver SQL de `public.games` y su trigger `games_guard`):
 //   1. Leer la partida y comprobar la versión esperada y que sigue en juego.
 //   2. Reservar el turno (lock_token; plazo de 20 s fijado por PostgreSQL).
-//   3. Decidir la acción (dado del servidor + IA) y aplicarla con el motor.
+//   3. Decidir la acción y aplicarla con el motor sobre el estado reservado.
 //   4. Confirmar como versión + 1 con el mismo token (libera la reserva).
 //   Si algo falla tras reservar, se libera la reserva.
+// `advanceGame` decide con la IA (dado del servidor + estrategia del personaje) y nunca juega el turno del
+// humano (`awaiting_human`); las acciones del humano usan el mismo protocolo (`humanAction.ts`).
 // Un reintento o una petición duplicada con la misma `expectedVersion` nunca repite un movimiento:
 // la versión ya habrá cambiado (version_conflict) o la reserva estará tomada (turn_in_progress).
 
-import { applyAction, type GameAction, type GameEvent } from "@/lib/engine";
+import { applyAction, type EngineError, type GameAction, type GameEvent, type GameState } from "@/lib/engine";
 import type { RandomSource } from "./ai";
 import { decideActionWithSelector, type MoveFallbackReason } from "./moveSelector/decide";
 import type { MoveSelector } from "./moveSelector/gateway";
 import type { MoveQuota } from "./moveSelector/quota";
 import type { GamesRepository } from "./repository";
+import { isHumanTurn } from "./match";
 import type { StoredGame } from "./schemas";
 
 export type AdvanceResult =
@@ -25,7 +28,13 @@ export type AdvanceResult =
   /** Otra petición tiene reservado el turno ahora mismo. */
   | { kind: "turn_in_progress" }
   /** La reserva caducó antes de confirmar: no se ha guardado nada. */
-  | { kind: "lease_expired" };
+  | { kind: "lease_expired" }
+  /** Avance de la IA: le toca al jugador humano (nunca se juega por él). No se ha reservado nada. */
+  | { kind: "awaiting_human"; version: number }
+  /** Acción humana: no es el turno del humano (o la partida no tiene humano). No se ha reservado nada. */
+  | { kind: "not_your_turn"; version: number }
+  /** Acción humana: el motor la rechaza (código del motor). No se ha guardado nada. */
+  | { kind: "illegal_action"; version: number; reason: EngineError };
 
 export interface AdvanceDeps {
   repository: GamesRepository;
@@ -68,11 +77,68 @@ export class EngineRejectedActionError extends Error {
 export async function advanceGame(id: string, expectedVersion: number, deps: AdvanceDeps): Promise<AdvanceResult> {
   const { repository, rollDie, newToken, random, moveSelector, moveQuota, signal, onMoveFallback, onMoveTrace } = deps;
 
+  return runTurn(id, expectedVersion, {
+    repository,
+    newToken,
+    // Nunca se juega por el humano: si le toca a él, no se reserva (y, por si acaso, tampoco con el estado reservado).
+    check: (state, version) => (isHumanTurn(state) ? { kind: "awaiting_human", version } : null),
+    // Con dos o más movimientos legales y selector, se consulta al LLM (dentro de la reserva: su respuesta solo
+    // puede aplicarse a esta versión) y, si falla, a la estrategia local. El motor vuelve a validar después.
+    decide: async (state) => {
+      const decided = await decideActionWithSelector(state, {
+        rollDie,
+        random,
+        selector: moveSelector,
+        signal,
+        onFallback: onMoveFallback,
+        consumeQuota: moveQuota ? () => moveQuota.tryConsume(id) : undefined,
+      });
+      return {
+        action: decided.action,
+        afterCommit: decided.consulted
+          ? (saved) => traceQuietly(onMoveTrace, { source: decided.source, ...decided.consulted!, saved })
+          : undefined,
+      };
+    },
+  });
+}
+
+/** Decisión de un turno: la acción y, opcionalmente, qué hacer al saber si se guardó (trazas). */
+export interface TurnDecision {
+  action: GameAction;
+  afterCommit?: (saved: boolean) => void;
+}
+
+export interface TurnDeps {
+  repository: GamesRepository;
+  newToken: () => string;
+  /**
+   * Comprobación del estado antes de reservar y, otra vez, sobre el estado reservado (defensa: con la misma
+   * versión es el mismo estado). Un resultado distinto de `null` termina sin aplicar nada.
+   */
+  check: (state: GameState, version: number) => AdvanceResult | null;
+  /** Elige la acción sobre el estado reservado (solo se llama con la reserva tomada). */
+  decide: (state: GameState) => Promise<TurnDecision>;
+}
+
+/**
+ * Protocolo común de un turno (IA o humano):
+ *   1. Leer la partida y comprobar la versión esperada, que sigue en juego y `check`.
+ *   2. Reservar el turno (lock_token; plazo de 20 s fijado por PostgreSQL).
+ *   3. `check` sobre el estado reservado, decidir y aplicar con el motor.
+ *   4. Confirmar como versión + 1 con el mismo token (libera la reserva).
+ *   Si algo falla o se rechaza tras reservar, se libera la reserva.
+ */
+export async function runTurn(id: string, expectedVersion: number, deps: TurnDeps): Promise<AdvanceResult> {
+  const { repository, newToken, check, decide } = deps;
+
   // 1. Comprobaciones previas (evitan reservar en vano y dan respuestas precisas).
   const current = await repository.get(id);
   if (!current) return { kind: "not_found" };
   if (current.version !== expectedVersion) return { kind: "version_conflict", currentVersion: current.version };
   if (current.status === "finished") return { kind: "game_finished", version: current.version };
+  const precheck = check(current.state, current.version);
+  if (precheck) return precheck;
 
   // 2. Reservar. Si falla, se averigua el motivo con una lectura nueva.
   const token = newToken();
@@ -86,18 +152,13 @@ export async function advanceGame(id: string, expectedVersion: number, deps: Adv
   }
 
   try {
-    // 3. Decidir y aplicar con el motor sobre el estado reservado (el de la BD en esa versión). Con dos o más
-    //    movimientos legales y selector, se consulta al LLM (dentro de esta reserva: su respuesta solo puede
-    //    aplicarse a esta versión) y, si falla, a la estrategia local. El motor vuelve a validar abajo.
-    const decided = await decideActionWithSelector(claimed.state, {
-      rollDie,
-      random,
-      selector: moveSelector,
-      signal,
-      onFallback: onMoveFallback,
-      consumeQuota: moveQuota ? () => moveQuota.tryConsume(id) : undefined,
-    });
-    const { action } = decided;
+    // 3. Todo se decide y se aplica sobre el estado reservado (el de la BD en esa versión).
+    const rejected = check(claimed.state, claimed.version);
+    if (rejected) {
+      await releaseQuietly(repository, id, token);
+      return rejected;
+    }
+    const { action, afterCommit } = await decide(claimed.state);
     const result = applyAction(claimed.state, action);
     if (!result.ok) throw new EngineRejectedActionError(`El motor rechazó ${action.type}: ${result.error}`);
 
@@ -107,7 +168,7 @@ export async function advanceGame(id: string, expectedVersion: number, deps: Adv
       action,
       events: result.events,
     });
-    if (decided.consulted) traceQuietly(onMoveTrace, { source: decided.source, ...decided.consulted, saved: saved !== null });
+    afterCommit?.(saved !== null);
     if (!saved) {
       await releaseQuietly(repository, id, token);
       return { kind: "lease_expired" };

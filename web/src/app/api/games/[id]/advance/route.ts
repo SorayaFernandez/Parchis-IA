@@ -1,7 +1,8 @@
 // POST /api/games/[id]/advance — aplica UNA acción (tirar o mover) del personaje en turno.
 // Cuerpo: { "expectedVersion": <versión que tiene el cliente> }.
 // 200: { id, version, status, winner, action, events, state }. El dado se genera aquí, en el servidor.
-// 409 (sin cambios en la partida): version_conflict | turn_in_progress | game_finished | lease_expired.
+// 409 (sin cambios en la partida): version_conflict | turn_in_progress | game_finished | lease_expired |
+// awaiting_human (le toca al jugador humano: la IA nunca juega por él).
 
 import { randomInt, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -120,6 +121,14 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
         return conflict("turn_in_progress", "Otro proceso está resolviendo este turno.");
       case "lease_expired":
         return conflict("lease_expired", "La reserva del turno caducó; no se ha guardado nada.");
+      case "awaiting_human":
+        // Le toca al jugador humano: la IA nunca juega por él. Sin reservar ni cambiar nada.
+        return conflict("awaiting_human", "Es el turno del jugador.", result.version);
+      case "not_your_turn":
+      case "illegal_action":
+        // Solo los produce una acción humana (no este endpoint).
+        console.error("[POST /api/games/[id]/advance] resultado inesperado:", result.kind);
+        return errorResponse(500, "internal_error", "Error inesperado.");
     }
   } catch (error) {
     if (error instanceof EngineRejectedActionError) {

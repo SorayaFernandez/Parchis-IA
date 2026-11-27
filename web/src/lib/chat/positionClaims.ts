@@ -161,7 +161,9 @@ export function unbackedWinClaim(text: string, request: StandingRequest): string
   for (const m of t.matchAll(WIN_YOU)) claims.push({ index: m.index ?? 0, term: m[0] });
   for (const m of t.matchAll(WIN_FACTIVE)) claims.push({ index: m.index ?? 0, term: m[0] });
   if (rival) {
-    for (const name of NAME_FORMS[rival] ?? [normalizeText(CHARACTER_NAMES[rival] ?? "")]) {
+    // Solo los nombres de los personajes. El jugador humano no tiene nombre en las frases (se le habla de tú: ya
+    // lo cubre la segunda persona), y un nombre vacío coincidiría con cualquier texto.
+    for (const name of NAME_FORMS[rival] ?? (CHARACTER_NAMES[rival] ? [normalizeText(CHARACTER_NAMES[rival])] : [])) {
       const words = name.split(/\s+/).join("\\s+");
       const re = new RegExp(String.raw`(?<![\p{L}])${words}\s+(?:(?:ya|seguro|claro|tambien|siempre)\s+)?${WIN_THIRD}(?![\p{L}])${WIN_OBJECT}`, "gu");
       for (const m of t.matchAll(re)) claims.push({ index: m.index ?? 0, term: m[0] });
