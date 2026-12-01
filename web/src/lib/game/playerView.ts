@@ -33,7 +33,10 @@ export interface PlayerContext {
 export type PlayerStatus =
   | { kind: "spectator" }
   | { kind: "your_roll" }
-  /** `auto`: ficha que se mueve sola (una sola jugada o todas equivalentes); `null` si hay que elegir. */
+  /**
+   * `auto`: ficha que se mueve sola cuando hay varias jugadas y todas son equivalentes; `null` si hay que elegirla en el
+   * tablero (también con una sola jugada legal: el jugador la pulsa).
+   */
   | { kind: "your_move"; pieces: number[]; auto: number | null }
   | { kind: "your_bonus"; amount: number; pieces: number[]; auto: number | null }
   | { kind: "acting" }
@@ -59,7 +62,8 @@ export function playerStatus(state: GameState, ctx: PlayerContext): PlayerStatus
   if (!ctx.awaitingHuman) return { kind: "animating" };
   if (canHumanRoll(state)) return { kind: "your_roll" };
   const pieces = humanMovablePieces(state);
-  const auto = pieces.length === 1 ? pieces[0] : equivalentMovePiece(state, pieces);
+  // Con una sola jugada legal no se mueve sola: el jugador la pulsa en el tablero. Solo varias equivalentes.
+  const auto = equivalentMovePiece(state, pieces);
   if (state.pendingBonus) return { kind: "your_bonus", amount: state.pendingBonus.amount, pieces, auto };
   return { kind: "your_move", pieces, auto };
 }
@@ -108,10 +112,11 @@ export function playerStatusText(status: PlayerStatus, names: Readonly<Record<Pl
     case "your_roll":
       return "Tu turno: lanza el dado";
     case "your_move":
-      if (status.pieces.length === 1) return "Solo puedes mover una ficha";
+      if (status.pieces.length === 1) return "Solo puedes mover una ficha: púlsala en el tablero";
       return status.auto !== null ? "Todas tus jugadas son iguales: se mueve sola" : "Elige qué ficha mueves";
     case "your_bonus":
-      return status.auto !== null && status.pieces.length > 1
+      if (status.pieces.length === 1) return `Bonus de +${status.amount}: solo puedes mover una ficha, púlsala en el tablero`;
+      return status.auto !== null
         ? `Bonus de +${status.amount}: todas tus jugadas son iguales, se mueve sola`
         : `Bonus de +${status.amount}: elige qué ficha mueves`;
     case "acting":
@@ -141,9 +146,8 @@ export function selectablePieces(state: GameState, ctx: PlayerContext): number[]
 }
 
 /**
- * Ficha que se mueve sola: con una única jugada legal no hace falta elegir (como con los personajes, que no
- * consultan nada con una sola opción), y tampoco si todas son equivalentes (`equivalentMovePiece`). `null` si hay
- * que elegir o no se puede mover.
+ * Ficha que se mueve sola: solo si hay varias jugadas legales y todas son equivalentes (`equivalentMovePiece`). Con
+ * una única jugada legal, el jugador la pulsa en el tablero. `null` si hay que elegir o no se puede mover.
  */
 export function autoMovePiece(state: GameState, ctx: PlayerContext): number | null {
   const status = playerStatus(state, ctx);

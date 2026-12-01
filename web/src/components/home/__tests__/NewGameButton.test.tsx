@@ -73,9 +73,9 @@ describe("portada", () => {
     expect(html.match(/<title>Ficha /g)).toHaveLength(16);
   });
 
-  it("textos de «Juega tú contra tres»: el atajo con el enlace solo en «tú contra tres de ellos» y el párrafo nuevo", async () => {
+  it("textos de «Juega tú contra tres»: toda la frase «También puedes jugar tú contra tres de ellos» es el enlace y el párrafo nuevo", async () => {
     const html = renderToStaticMarkup(await Home());
-    expect(html).toMatch(/>También puedes jugar <a [^>]*href="#jugar"[^>]*>tú contra tres de ellos<\/a>/);
+    expect(html).toMatch(/<p [^>]*><a [^>]*href="#jugar"[^>]*>También puedes jugar tú contra tres de ellos<\/a><\/p>/);
     expect(html.match(/href="#jugar"/g)).toHaveLength(1);
     expect(html).not.toContain("O juega tú contra tres de ellos");
     expect(html).toContain("Elige un color: tú juegas con esas fichas. Sin registro: la partida es solo tuya en este navegador.");
@@ -114,9 +114,12 @@ describe("portada: textos", () => {
   it("quedan exactamente como se pidió", async () => {
     const html = renderToStaticMarkup(await Home());
     const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-    // «Parchís» en la marca, el título y el pie; ya no «Parchís IA» ni el enlace «Demostración» de la cabecera.
+    // «Parchís» en la marca y el título; ya no «Parchís IA» ni el enlace «Demostración» de la cabecera.
     expect(text).not.toContain("Parchís IA");
-    expect(html.match(/>Parchís</g)?.length).toBeGreaterThanOrEqual(3);
+    expect(html.match(/>Parchís</g)?.length).toBeGreaterThanOrEqual(2);
+    // El pie firma la autora, con el mismo estilo de siempre.
+    expect(html).toMatch(/<footer class="border-t border-white\/10 py-6 text-center text-sm text-slate-500">Creado por Soraya Fernández Ramírez<\/footer>/);
+    expect(html).not.toMatch(/<footer[^>]*>Parchís<\/footer>/);
     expect(text).not.toMatch(/\bDemostración\b/);
     expect(text).toContain("hablan por el chat");
     expect(text).not.toContain("se pican en el chat");

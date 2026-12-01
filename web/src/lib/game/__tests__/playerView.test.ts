@@ -79,10 +79,17 @@ describe("estado del jugador, dado y fichas", () => {
     expect(selectablePieces(state, player({ role: "spectator" }))).toEqual([]);
   });
 
-  it("con una sola jugada legal, se mueve sola (la del motor; con un 5, sacar ficha es obligatorio)", () => {
+  it("con una sola jugada legal, NO se mueve sola: es la única ficha pulsable (con un 5, sacar ficha es obligatorio)", () => {
     const single = rolled(put(start, 0, 3), 4); // solo la ficha 0 está fuera
-    expect(autoMovePiece(single, player())).toBe(0);
-    expect(playerStatusText(playerStatus(single, player()), PLAYER_NAMES)).toBe("Solo puedes mover una ficha");
+    expect(autoMovePiece(single, player())).toBeNull();
+    expect(selectablePieces(single, player())).toEqual([0]);
+    expect(playerStatus(single, player())).toMatchObject({ kind: "your_move", pieces: [0], auto: null });
+    expect(playerStatusText(playerStatus(single, player()), PLAYER_NAMES)).toBe("Solo puedes mover una ficha: púlsala en el tablero");
+    // Con bonus y una sola ficha que pueda usarlo, igual: se elige en el tablero.
+    const bonus: GameState = { ...put(start, 0, 3), pendingBonus: { playerId: HUMAN_ID, amount: 10, reason: "goal", fromSix: false } };
+    expect(selectablePieces(bonus, player())).toEqual([0]);
+    expect(autoMovePiece(bonus, player())).toBeNull();
+    expect(playerStatusText(playerStatus(bonus, player()), PLAYER_NAMES)).toBe("Bonus de +10: solo puedes mover una ficha, púlsala en el tablero");
     const five = rolled(put(start, 0, 3), 5); // obligado a salir: tres fichas en casa
     expect(selectablePieces(five, player())).toEqual(getAvailableMoves(five));
     expect(selectablePieces(five, player())).not.toContain(0);
@@ -199,12 +206,12 @@ describe("jugadas equivalentes (selección automática)", () => {
     expect(playerStatusText(playerStatus(state, player()), PLAYER_NAMES)).toBe("Elige qué ficha mueves");
   });
 
-  it("sin jugadas equivalentes, como antes: con varias distintas hay que elegir y con una sola se mueve sola", () => {
+  it("sin jugadas equivalentes: con varias distintas hay que elegir y con una sola también (se pulsa en el tablero)", () => {
     const two = rolled(put(put(start, 0, 3), 1, 10), 4);
     expect(equivalentMovePiece(two, legal(two))).toBeNull();
     expect(autoMovePiece(two, player())).toBeNull();
     const one = rolled(put(start, 0, 3), 4);
-    expect(autoMovePiece(one, player())).toBe(0);
+    expect(autoMovePiece(one, player())).toBeNull();
     expect(equivalentMovePiece(one, legal(one))).toBeNull(); // con una sola no hace falta compararlas
     // Bonus con fichas en sitios distintos: elegir.
     const bonus: GameState = { ...put(put(start, 0, 3), 1, 10), pendingBonus: { playerId: HUMAN_ID, amount: 20, reason: "capture", fromSix: false } };

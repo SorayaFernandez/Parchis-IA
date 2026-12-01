@@ -106,9 +106,8 @@ export default async function Home() {
           </div>
 
           <p className="mt-5 text-base font-semibold text-slate-200">
-            También puedes jugar{" "}
             <a href="#jugar" className="underline decoration-white/30 underline-offset-4 hover:decoration-white">
-              tú contra tres de ellos
+              También puedes jugar tú contra tres de ellos
             </a>
           </p>
 
@@ -203,7 +202,7 @@ export default async function Home() {
         </div>
       </section>
 
-      <footer className="border-t border-white/10 py-6 text-center text-sm text-slate-500">Parchís</footer>
+      <footer className="border-t border-white/10 py-6 text-center text-sm text-slate-500">Creado por Soraya Fernández Ramírez</footer>
     </main>
   );
 }

@@ -20,7 +20,7 @@ import {
 import type { PlayerViewProps } from "./GameView";
 import { useCountdown } from "./useCountdown";
 
-/** Pausa antes de mover sola la única ficha posible (para que se vea el dado). */
+/** Pausa antes de mover sola la ficha cuando todas las jugadas son equivalentes (para que se vea el dado). */
 const AUTO_MOVE_MS = 700;
 
 /**
@@ -30,8 +30,9 @@ const AUTO_MOVE_MS = 700;
  *   si no lo trae (p. ej., se llegó desde un enlace de otro sitio: la cookie es SameSite=Strict), se pregunta una
  *   vez con una petición del mismo origen. La cookie es HttpOnly: aquí nunca se lee. Si el servidor responde
  *   `no_seat` a una jugada, pasa a espectador con una explicación.
- * - Acciones: `act` del controlador (una a la vez, sin reintentos automáticos). Con una sola jugada posible, la
- *   ficha se mueve sola una vez por versión (si falla, no se repite: queda para que la elija la persona).
+ * - Acciones: `act` del controlador (una a la vez, sin reintentos automáticos). Las fichas se eligen en el tablero,
+ *   también si solo hay una jugada legal. Solo con varias jugadas equivalentes la ficha se mueve sola, una vez por
+ *   versión (si falla, no se repite: queda para que la elija la persona).
  */
 export function usePlayer({
   initial,
@@ -98,7 +99,7 @@ export function usePlayer({
     [act, currentVersion],
   );
 
-  // Una sola jugada posible: se hace sola, una vez por versión y con la pestaña visible.
+  // Varias jugadas equivalentes: se hace sola, una vez por versión y con la pestaña visible (con una sola, no).
   const auto = role === "player" ? autoMovePiece(state, ctx) : null;
   useEffect(() => {
     if (auto === null || !visible || lastAuto.current === latestVersion) return;

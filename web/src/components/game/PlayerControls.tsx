@@ -55,8 +55,8 @@ export function TurnCountdown({ countdown, role }: { countdown: CountdownView; r
 /**
  * Controles del jugador humano dentro del panel del dado (el texto de qué toca, `statusText`, lo muestra el propio
  * panel en lugar del de la fase): «Lanzar dado», activo solo cuando puede tirar. Las fichas se eligen pulsándolas
- * en el tablero (botones accesibles con teclado; con una sola jugada o con todas equivalentes, la ficha se mueve
- * sola). Como espectador, solo el aviso. Sin hooks: solo presentación.
+ * en el tablero (botones accesibles con teclado), también si solo hay una jugada legal; solo con varias jugadas
+ * equivalentes la ficha se mueve sola. Como espectador, solo el aviso. Sin hooks: solo presentación.
  */
 export function PlayerControls({ role, canRoll, onRoll, acting, finished = false, message, countdown = null }: PlayerControlsProps) {
   return (

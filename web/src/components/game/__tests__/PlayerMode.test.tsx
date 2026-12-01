@@ -105,6 +105,51 @@ describe("/partida/[id] con jugador humano", () => {
   });
 });
 
+describe("una sola ficha legal: se elige en el tablero", () => {
+  /** El humano (rosa) con una sola ficha fuera, tras sacar un 4: una única jugada legal (la ficha 0). */
+  function oneOption(): GameState {
+    const state = createHumanMatch("pink");
+    state.players.find((p) => p.id === HUMAN_ID)!.pieces[0] = { state: "track", steps: 3, arrivalOrder: 1 };
+    const result = applyAction(state, { type: "roll", playerId: HUMAN_ID, value: 4 });
+    if (!result.ok) throw new Error(result.error);
+    return result.state;
+  }
+
+  it("con asiento: la única ficha legal es pulsable, el resto no, y el panel pide pulsarla", () => {
+    const html = render(game(oneOption(), { version: 2 }), true);
+    const svg = svgOf(html);
+    const buttons = svg.match(/<g[^>]*role="button"[^>]*>/g) ?? [];
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toContain('tabindex="0"');
+    expect(buttons[0]).toMatch(/aria-label="Mover la ficha 1 rosa/);
+    expect(html).toContain("Solo puedes mover una ficha: púlsala en el tablero");
+    expect(isDisabled(rollButton(html))).toBe(true);
+  });
+
+  it("al pulsarla (clic o teclado), se pide mover exactamente esa ficha; sin pulsar, nada", async () => {
+    const { ParchisBoard } = await import("@/components/board/ParchisBoard");
+    const state = oneOption();
+    const onSelectPiece = vi.fn();
+    // ParchisBoard no usa hooks: se puede llamar directamente y recorrer sus fichas.
+    const tree = ParchisBoard({ state, selectablePieces: [0], selectablePlayerId: HUMAN_ID, onSelectPiece });
+    const pieces: { props: { piece: { playerId: string; pieceIndex: number }; onSelect?: () => void } }[] = [];
+    const walk = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) return node.forEach(walk);
+      const el = node as { props?: { piece?: unknown; children?: unknown } };
+      if (el.props?.piece) pieces.push(el as never);
+      walk(el.props?.children);
+    };
+    walk(tree);
+    const selectable = pieces.filter((p) => p.props.onSelect);
+    expect(selectable).toHaveLength(1);
+    expect(selectable[0].props.piece).toMatchObject({ playerId: HUMAN_ID, pieceIndex: 0 });
+    expect(onSelectPiece).not.toHaveBeenCalled();
+    selectable[0].props.onSelect!();
+    expect(onSelectPiece).toHaveBeenCalledExactlyOnceWith(0);
+  });
+});
+
 describe("portada: elegir color para jugar contra la IA", () => {
   const noop = () => {};
   it("ofrece los cuatro colores con el personaje al que sustituyes; el elegido se marca y da nombre al botón", () => {

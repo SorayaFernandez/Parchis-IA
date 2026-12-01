@@ -882,6 +882,33 @@ describe("LiveGameController: partidas con jugador humano", () => {
     controller.stop();
   });
 
+  it("una sola ficha legal: nada se mueve hasta que el jugador la elige; al elegirla se mueve esa y la IA sigue sola", async () => {
+    const state = createHumanMatch("pink");
+    state.players.find((p) => p.id === HUMAN_ID)!.pieces[0] = { state: "track", steps: 3, arrivalOrder: 1 };
+    const world = await createWorld({ state });
+    const { controller } = player(world);
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    world.setHumanDie(() => 4);
+    expect(await controller.act({ type: "roll" })).toEqual({ ok: true, version: 2 });
+    expect(humanMovablePieces(world.memory.rows.get(world.id)!.game.state)).toEqual([0]);
+    // Sin pulsar: ni /actions ni cambios (antes del plazo de 60 s).
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(actionPosts(world)).toBe(1);
+    expect(world.serverVersion()).toBe(2);
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    // Al pulsarla: se mueve exactamente esa ficha (4 casillas).
+    expect(await controller.act({ type: "move", pieceIndex: 0 })).toEqual({ ok: true, version: 3 });
+    const moved = world.memory.rows.get(world.id)!.game;
+    expect(moved.lastAction).toEqual({ type: "move", playerId: HUMAN_ID, pieceIndex: 0 });
+    expect(moved.state.players.find((p) => p.id === HUMAN_ID)!.pieces[0]).toMatchObject({ state: "track", steps: 7 });
+    // Con un 4, el turno pasa a la IA, que mueve sola.
+    await runUntil(() => world.serverVersion() >= 6);
+    expect(advancePosts(world)).toBeGreaterThan(0);
+    expect(actionPosts(world)).toBe(2);
+    controller.stop();
+  });
+
   it("sin acciones dobles: una segunda act a la vez es «busy» y solo hay un POST; fuera de turno no se envía", async () => {
     const world = await createWorld({ state: createHumanMatch("pink") });
     const { controller } = player(world);
@@ -1259,6 +1286,47 @@ describe("LiveGameController: plazo de 60 s del turno humano", () => {
     expect(actionPosts(other)).toBe(0);
     await runUntil(() => other.serverVersion() >= 2, 2_000);
     tab.controller.stop();
+  });
+
+  it("una sola ficha legal sin pulsar: ninguna acción manual; a los 60 s el servidor la mueve (estrategia local, sin LLM ni duplicados)", async () => {
+    const state = createHumanMatch("pink");
+    state.players.find((p) => p.id === HUMAN_ID)!.pieces[0] = { state: "track", steps: 3, arrivalOrder: 1 };
+    const world = await createWorld({ state });
+    const selectTurns: string[] = [];
+    const quotaTurns: string[] = [];
+    world.setAdvanceExtra({
+      moveSelector: { select: async (s) => (selectTurns.push(s.turn), { ok: false, error: new Error("x") as never }), isAvailable: () => true },
+      moveQuota: { tryConsume: async () => (quotaTurns.push(game(world).state.turn), { kind: "exhausted" }) as never },
+    });
+    const { controller } = world.spectator();
+    const actions = new Map<number, unknown>();
+    controller.subscribe(() => actions.set(controller.getSnapshot().latest.version, controller.getSnapshot().latest.lastAction));
+    controller.start();
+    await vi.advanceTimersByTimeAsync(10);
+    world.setHumanDie(() => 4);
+    expect(await controller.act({ type: "roll" })).toEqual({ ok: true, version: 2 }); // el plazo de mover empieza aquí
+    const before = game(world).state;
+    expect(humanMovablePieces(before)).toEqual([0]);
+    const advanceBefore = advancePosts(world);
+
+    // Sin pulsarla: ninguna acción manual ni avance hasta el plazo.
+    await vi.advanceTimersByTimeAsync(59_990);
+    expect(actionPosts(world)).toBe(1); // solo la tirada
+    expect(advancePosts(world)).toBe(advanceBefore);
+    expect(world.serverVersion()).toBe(2);
+
+    // Al vencer, el controlador pide /advance (una vez, para la versión 2) y el servidor mueve la única ficha legal.
+    // (Después la IA sigue con sus propios /advance.)
+    await vi.advanceTimersByTimeAsync(20);
+    expect(world.responses.filter((r) => r.method === "POST" && r.expected === 2)).toHaveLength(1);
+    await runUntil(() => controller.getSnapshot().latest.version >= 3, 2_000);
+    expect(actions.get(3)).toEqual({ type: "move", playerId: HUMAN_ID, pieceIndex: 0 });
+    expect(actions.get(3)).toEqual(decideAction(before, () => 1));
+    expect(world.responses.filter((r) => r.method === "POST" && r.expected === 2 && r.status === 200)).toHaveLength(1); // un solo movimiento
+    expect(actionPosts(world)).toBe(1);
+    expect(selectTurns).not.toContain(HUMAN_ID);
+    expect(quotaTurns).not.toContain(HUMAN_ID);
+    controller.stop();
   });
 
   it("las acciones automáticas no llaman al selector LLM ni consumen su cupo", async () => {
