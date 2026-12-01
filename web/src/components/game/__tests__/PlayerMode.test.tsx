@@ -65,19 +65,23 @@ describe("/partida/[id] con jugador humano", () => {
     expect(svgOf(html)).not.toContain('role="button"');
   });
 
-  it("con varias jugadas: solo sus fichas legales son botones (tablero y lista) y no se puede lanzar", () => {
+  it("con varias jugadas: solo sus fichas legales son botones en el tablero, sin botones «Ficha N», y no se puede lanzar", () => {
     const html = render(game(twoOptions(), { version: 2 }), true);
     const svg = svgOf(html);
     expect(svg.match(/role="button"/g)).toHaveLength(2);
     expect(svg).toContain('aria-label="Mover la ficha 1 rosa');
     expect(svg).toContain('aria-label="Mover la ficha 2 rosa');
     expect(svg).not.toMatch(/aria-label="Mover la ficha \d (morado|verde|azul)/);
-    expect(isDisabled(buttonWith(html, "Ficha 1"))).toBe(false);
-    expect(buttonWith(html, "Ficha 1")).toContain('aria-label="Mover la ficha 1"');
-    expect(buttonWith(html, "Ficha 2")).toContain('aria-label="Mover la ficha 2"');
-    expect(buttonWith(html, "Ficha 3")).toBeNull();
+    // Ya no hay botones «Ficha N» en el panel: se elige pulsando la ficha en el tablero.
+    for (const n of [1, 2, 3, 4]) expect(buttonWith(html, `Ficha ${n}`)).toBeNull();
+    expect(html).not.toMatch(/<button[^>]*aria-label="Mover la ficha/);
+    // Las fichas pulsables del tablero siguen siendo accesibles: botón, foco con el teclado y nombre.
+    for (const tag of svg.match(/<g[^>]*role="button"[^>]*>/g)!) {
+      expect(tag).toContain('tabindex="0"');
+      expect(tag).toMatch(/aria-label="Mover la ficha \d rosa/);
+    }
     expect(html).toContain("Elige qué ficha mueves");
-    expect(rollButton(html)).toBeNull(); // en lugar del dado (no se puede lanzar), las fichas
+    expect(isDisabled(rollButton(html))).toBe(true); // el dado, desactivado: toca mover
   });
 
   it("terminada: sin acciones, con el resultado en segunda persona y la opción de jugar otra", () => {

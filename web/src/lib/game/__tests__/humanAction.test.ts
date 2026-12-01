@@ -119,7 +119,7 @@ describe("humanAct: tiradas y movimientos", () => {
     const moved = advanced(await act(world, 2, { type: "move", pieceIndex: 0 }));
     expect(moved.events.map((e) => e.type)).toContain("roll_again");
     expect(canHumanRoll(moved.game.state)).toBe(true);
-    expect(await advance(world, 3)).toEqual({ kind: "awaiting_human", version: 3 });
+    expect(await advance(world, 3)).toMatchObject({ kind: "awaiting_human", version: 3 });
   });
 
   it("tercer 6 seguido: la última ficha movida vuelve a casa y pasa el turno", async () => {
@@ -148,7 +148,7 @@ describe("turnos: el humano y la IA nunca juegan el turno del otro", () => {
 
   it("en el turno del humano, la IA recibe awaiting_human sin reservar; en el suyo, avanza", async () => {
     const world = await setup(createHumanMatch("pink"));
-    expect(await advance(world, 1)).toEqual({ kind: "awaiting_human", version: 1 });
+    expect(await advance(world, 1)).toMatchObject({ kind: "awaiting_human", version: 1 });
     expect(world.calls.claim).toBe(0);
     advanced(await act(world, 1, { type: "roll" }, () => 3)); // sin movimientos: pasa a la IA
     advanced(await advance(world, 2));
@@ -202,7 +202,7 @@ describe("concurrencia, reintentos y fallos", () => {
     const world = await setup();
     const [human, ai] = await Promise.all([act(world, 1, { type: "roll" }, () => 3), advance(world, 1)]);
     expect(human.kind).toBe("advanced");
-    expect(ai).toEqual({ kind: "awaiting_human", version: 1 });
+    expect(ai).toMatchObject({ kind: "awaiting_human", version: 1 });
     // Turno de la IA: el humano no reserva.
     const v = world.rows.get(world.id)!.game.version;
     const [ai2, human2] = await Promise.all([advance(world, v), act(world, v, { type: "roll" })]);
@@ -267,7 +267,7 @@ describe("partidas completas: humano por acciones y la IA por el avance", () => 
       let result: AdvanceResult;
       if (isHumanTurn(game.state)) {
         humanActions++;
-        expect(await advance(world, version)).toEqual({ kind: "awaiting_human", version });
+        expect(await advance(world, version)).toMatchObject({ kind: "awaiting_human", version });
         const intent: HumanIntent = canHumanRoll(game.state) ? { type: "roll" } : { type: "move", pieceIndex: humanMovablePieces(game.state).at(-1)! };
         result = await act(world, version, intent, die);
       } else {

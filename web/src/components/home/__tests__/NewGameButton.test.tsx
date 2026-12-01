@@ -56,8 +56,14 @@ describe("portada", () => {
     for (const name of ["Brava", "Don Ernesto", "Abuela Pilar", "Chispa"]) expect(html).toContain(name);
     for (const tagline of ["Agresiva y competitiva", "Estratega y calculador", "Prudente y entrañable", "Imprevisible y divertido"]) expect(html).toContain(tagline);
     expect(html).toContain("Ellos juegan. Tú miras.");
-    // Las dos llamadas a la acción, arriba y al final: la partida real (botón) y la demostración (/tablero).
-    expect(html.match(/<button[^>]*>Nueva partida<\/button>/g)).toHaveLength(2);
+    // Las llamadas a la acción, solo arriba: la partida real (botón) y la demostración (/tablero). La sección final
+    // conserva su título y su párrafo, sin botones.
+    expect(html.match(/<button[^>]*>Nueva partida<\/button>/g)).toHaveLength(1);
+    expect(html.match(/Ver una partida de demostración/g)).toHaveLength(1);
+    expect(html).toContain("¿Quién ganará esta vez?");
+    expect(html).toContain("Cada partida es distinta: el dado, las decisiones y los comentarios cambian.");
+    const closing = html.slice(html.indexOf("¿Quién ganará esta vez?"));
+    expect(closing).not.toMatch(/<button|<a /);
     const hrefs = [...html.matchAll(/<a [^>]*href="([^"]+)"/g)].map((m) => m[1]);
     // La demostración y el atajo a «Juega tú contra tres» (#jugar, en la misma página).
     expect(new Set(hrefs)).toEqual(new Set(["/tablero", "#jugar"]));
@@ -65,6 +71,15 @@ describe("portada", () => {
     // El tablero real con fichas de una partida a mitad de juego.
     expect(html).toContain('aria-label="Tablero de Parchís"');
     expect(html.match(/<title>Ficha /g)).toHaveLength(16);
+  });
+
+  it("textos de «Juega tú contra tres»: el atajo con el enlace solo en «tú contra tres de ellos» y el párrafo nuevo", async () => {
+    const html = renderToStaticMarkup(await Home());
+    expect(html).toMatch(/>También puedes jugar <a [^>]*href="#jugar"[^>]*>tú contra tres de ellos<\/a>/);
+    expect(html.match(/href="#jugar"/g)).toHaveLength(1);
+    expect(html).not.toContain("O juega tú contra tres de ellos");
+    expect(html).toContain("Elige un color: tú juegas con esas fichas. Sin registro: la partida es solo tuya en este navegador.");
+    expect(html).not.toContain("se queda mirando");
   });
 
   it("NewGameButton se puede renderizar en el servidor (estado inicial)", () => {

@@ -43,11 +43,18 @@ export function useLiveGame(initial: GameResponse) {
 
   useEffect(() => controller.setVisible(visible), [controller, visible]);
 
-  // Red recuperada (evento del navegador): ponerse al día sin esperar al reintento.
+  // Red recuperada (evento del navegador): ponerse al día sin esperar al reintento. Sin red, el turno humano no
+  // pide nada (ni sondeos ni vencimientos) hasta recuperarla.
   useEffect(() => {
     const onOnline = () => controller.networkRestored();
+    const onOffline = () => controller.networkLost();
+    if (navigator.onLine === false) controller.networkLost();
     window.addEventListener("online", onOnline);
-    return () => window.removeEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
   }, [controller]);
 
   // Nuevo paso: animarlo (o avisar de que no hay nada que animar).
@@ -79,5 +86,5 @@ export function useLiveGame(initial: GameResponse) {
   const act = useCallback((intent: HumanIntent) => controller.act(intent), [controller]);
   const currentVersion = useCallback(() => controller.getSnapshot().latest.version, [controller]);
 
-  return { view, frame, act, currentVersion, visible };
+  return { view, frame, act, currentVersion, visible, now: controller.now };
 }

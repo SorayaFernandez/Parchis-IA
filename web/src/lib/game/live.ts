@@ -7,6 +7,7 @@
 import { z } from "zod";
 import { GameResponseSchema, toGameResponse, type GameResponse } from "./api";
 import { ENGINE_STATE_VERSION, GameActionSchema, GameEventSchema, GameRowSchema, GameStateSchema, toStoredGame } from "./schemas";
+import { parseTurnTimer, type TurnTimer } from "./turnTimer";
 
 /** Más versiones pendientes que esto → se salta a la última sin animar las intermedias. */
 export const MAX_QUEUE = 3;
@@ -83,8 +84,8 @@ const AdvanceResponseSchema = z.object({
 });
 
 export type AdvanceOutcome =
-  /** Nueva versión (200). */
-  | { kind: "update"; game: GameResponse }
+  /** Nueva versión (200). `turnTimer`: plazo de la fase nueva si le toca al jugador humano (hora de PostgreSQL). */
+  | { kind: "update"; game: GameResponse; turnTimer?: TurnTimer }
   /**
    * La partida avanzó o terminó por otro lado (409 version_conflict / game_finished): ponerse al día.
    * `currentVersion` (si el servidor la da) permite saltarse el GET si Realtime ya la entregó.
@@ -97,7 +98,7 @@ export type AdvanceOutcome =
    * que el estado conocido cambie de turno (acción humana confirmada, Realtime o GET). `currentVersion`: la del
    * servidor, para saber si este navegador va por detrás.
    */
-  | { kind: "awaiting_human"; currentVersion?: number }
+  | { kind: "awaiting_human"; currentVersion?: number; turnTimer?: TurnTimer }
   /**
    * Fallo transitorio (red, 503, 500, respuesta no válida): reintentar con espera creciente.
    * Con 429, `delayMs` es la espera que indica el servidor (Retry-After).
@@ -119,7 +120,9 @@ export function interpretAdvance(status: number, body: unknown, current: GameRes
       ...current,
       id, version, status: gameStatus, winner, state, lastAction: action, lastEvents: events,
     });
-    return game.success ? { kind: "update", game: game.data } : { kind: "retry", message: "Respuesta no válida del servidor." };
+    if (!game.success) return { kind: "retry", message: "Respuesta no válida del servidor." };
+    const turnTimer = parseTurnTimer(body);
+    return turnTimer ? { kind: "update", game: game.data, turnTimer } : { kind: "update", game: game.data };
   }
 
   const { error, currentVersion } = (body ?? {}) as { error?: { code?: unknown }; currentVersion?: unknown };
@@ -129,7 +132,13 @@ export function interpretAdvance(status: number, body: unknown, current: GameRes
       return Number.isInteger(currentVersion) ? { kind: "resync", currentVersion: currentVersion as number } : { kind: "resync" };
     }
     if (code === "awaiting_human") {
-      return Number.isInteger(currentVersion) ? { kind: "awaiting_human", currentVersion: currentVersion as number } : { kind: "awaiting_human" };
+      // Con el plazo de la fase (si el servidor lo conoce): el cliente vuelve a pedir el avance cuando venza.
+      const turnTimer = parseTurnTimer(body);
+      return {
+        kind: "awaiting_human",
+        ...(Number.isInteger(currentVersion) ? { currentVersion: currentVersion as number } : {}),
+        ...(turnTimer ? { turnTimer } : {}),
+      };
     }
     return { kind: "wait" }; // turn_in_progress, lease_expired
   }
@@ -174,16 +183,38 @@ export type HumanActionError =
   /** Sin respuesta (red): pudo aplicarse; se ha resincronizado. */
   | "network"
   /** El controlador se ha detenido (desmontado o partida no encontrada). */
-  | "stopped";
+  | "stopped"
+  /**
+   * Se acabó el tiempo de la fase (60 s, hora de PostgreSQL): la acción no se aplica y el servidor juega por el
+   * humano (409 turn_expired, ya confirmada), o el controlador ya sabía que había vencido y no la ha enviado.
+   */
+  | "turn_expired";
 
 export type HumanActionOutcome =
-  | { kind: "update"; game: GameResponse }
-  /** Rechazada. `resync`: la partida pudo cambiar (o aplicarse la acción): hay que ponerse al día con GET. */
-  | { kind: "rejected"; error: HumanActionError; message: string; resync: boolean; reason?: string; retryAfterMs?: number };
+  | { kind: "update"; game: GameResponse; turnTimer?: TurnTimer }
+  /**
+   * Rechazada. `resync`: la partida pudo cambiar (o aplicarse la acción): hay que ponerse al día con GET.
+   * Con `turn_expired`, `currentVersion` es la versión que confirmó el servidor y `turnTimer` el plazo de su fase.
+   */
+  | {
+      kind: "rejected";
+      error: HumanActionError;
+      message: string;
+      resync: boolean;
+      reason?: string;
+      retryAfterMs?: number;
+      currentVersion?: number;
+      turnTimer?: TurnTimer;
+    };
 
 /** Interpreta la respuesta de POST /api/games/[id]/actions (el 200 tiene la misma forma que /advance). */
 export function interpretHumanAction(status: number, body: unknown, current: GameResponse, retryAfter?: string | null): HumanActionOutcome {
-  const rejected = (error: HumanActionError, message: string, resync: boolean, extra: { reason?: string; retryAfterMs?: number } = {}): HumanActionOutcome => ({
+  const rejected = (
+    error: HumanActionError,
+    message: string,
+    resync: boolean,
+    extra: { reason?: string; retryAfterMs?: number; currentVersion?: number; turnTimer?: TurnTimer } = {},
+  ): HumanActionOutcome => ({
     kind: "rejected",
     error,
     message,
@@ -204,6 +235,14 @@ export function interpretHumanAction(status: number, body: unknown, current: Gam
   if (status === 409) {
     if (code === "not_your_turn") return rejected("not_your_turn", "No es tu turno.", true);
     if (code === "game_finished") return rejected("finished", "La partida ha terminado.", true);
+    if (code === "turn_expired") {
+      const { currentVersion } = body as { currentVersion?: unknown };
+      const turnTimer = parseTurnTimer(body);
+      return rejected("turn_expired", "Se acabó el tiempo: el sistema ha jugado por ti.", true, {
+        ...(Number.isInteger(currentVersion) ? { currentVersion: currentVersion as number } : {}),
+        ...(turnTimer ? { turnTimer } : {}),
+      });
+    }
     return rejected("conflict", "La partida ha cambiado; actualizando…", true); // version_conflict, turn_in_progress, lease_expired
   }
   if (status === 429) {

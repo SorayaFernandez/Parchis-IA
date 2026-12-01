@@ -26,6 +26,8 @@ export interface PlayerContext {
   acting: boolean;
   /** Animación de fichas en curso. */
   animating: boolean;
+  /** Se acabó el plazo de la fase (60 s): el servidor juega por el humano; sus controles quedan desactivados. */
+  timeUp?: boolean;
 }
 
 export type PlayerStatus =
@@ -36,6 +38,8 @@ export type PlayerStatus =
   | { kind: "your_bonus"; amount: number; pieces: number[]; auto: number | null }
   | { kind: "acting" }
   | { kind: "animating" }
+  /** Se acabó su tiempo: el sistema está jugando por él (sin controles hasta la versión siguiente). */
+  | { kind: "time_up" }
   | { kind: "other_turn"; playerId: PlayerId }
   /** El humano ya ha llevado sus cuatro fichas a la meta; los demás siguen por los otros puestos. */
   | { kind: "you_finished"; place: number }
@@ -50,6 +54,7 @@ export function playerStatus(state: GameState, ctx: PlayerContext): PlayerStatus
   const place = state.ranking.indexOf(HUMAN_ID);
   if (place >= 0) return { kind: "you_finished", place: place + 1 };
   if (!isHumanTurn(state)) return { kind: "other_turn", playerId: state.turn };
+  if (ctx.timeUp) return { kind: "time_up" };
   // Su turno, pero aún llegan versiones o se espera una: de momento, como si se moviera una ficha.
   if (!ctx.awaitingHuman) return { kind: "animating" };
   if (canHumanRoll(state)) return { kind: "your_roll" };
@@ -113,6 +118,8 @@ export function playerStatusText(status: PlayerStatus, names: Readonly<Record<Pl
       return "Enviando tu jugada…";
     case "animating":
       return "Moviendo ficha…";
+    case "time_up":
+      return "Se acabó el tiempo: el sistema juega por ti…";
     case "other_turn":
       return `Turno de ${names[status.playerId] ?? status.playerId}`;
     case "you_finished":
@@ -190,6 +197,8 @@ export function actionErrorText(error: HumanActionError, extra: { reason?: strin
       return "Espera a que termine la jugada en curso.";
     case "stopped":
       return "La partida ya no está activa.";
+    case "turn_expired":
+      return "Se acabó el tiempo: el sistema ha jugado por ti.";
   }
 }
 
@@ -208,4 +217,30 @@ export async function checkSeat(fetchFn: typeof fetch, gameId: string): Promise<
   } catch {
     return false;
   }
+}
+
+// ─── Plazo de 60 s del turno humano (solo presentación) ──────────────────────
+
+/** Lo que muestra la cuenta atrás: segundos que faltan y si se ha agotado. `null`: no hay plazo que mostrar. */
+export interface CountdownView {
+  seconds: number;
+  limitSeconds: number;
+  timeUp: boolean;
+}
+
+/**
+ * Segundos que faltan (redondeados hacia arriba: «1 s» hasta el último instante) a partir del plazo del controlador
+ * (`deadlineAt` en su reloj monótono, calculado con `deadline − serverTime` de PostgreSQL) y la lectura de ese mismo
+ * reloj. Se agota al llegar a cero o cuando el controlador ya ha pedido al servidor que juegue.
+ */
+export function countdownView(timer: { deadlineAt: number; limitMs: number; expired: boolean } | null, nowMs: number): CountdownView | null {
+  if (!timer) return null;
+  const seconds = Math.max(0, Math.ceil((timer.deadlineAt - nowMs) / 1000));
+  return { seconds, limitSeconds: Math.round(timer.limitMs / 1000), timeUp: timer.expired || seconds === 0 };
+}
+
+/** Texto de la cuenta atrás para quien juega o para quien mira. */
+export function countdownText(view: CountdownView, role: PlayerRole): string {
+  if (view.timeUp) return role === "player" ? "Se acabó el tiempo: el sistema juega por ti…" : "Se acabó el tiempo: el sistema juega por el jugador…";
+  return role === "player" ? `Te quedan ${view.seconds} s` : `Al jugador le quedan ${view.seconds} s`;
 }

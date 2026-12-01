@@ -2,9 +2,12 @@
 // Cuerpo (estricto): { "expectedVersion": <entero ≥ 1>, "action": { "type": "roll" } | { "type": "move", "pieceIndex": 0..3 } }.
 // El jugador sale SOLO del asiento (cookie `__Host-parchis_seat` firmada para esta partida): nunca del cliente,
 // que tampoco puede enviar el valor del dado (lo genera el servidor). Campos de más → 400.
-// 200: { id, version, status, winner, action, events, state } (la misma forma que /advance) y el asiento renovado.
+// 200: { id, version, status, winner, action, events, state } (la misma forma que /advance; con `turnTimer` si la
+// nueva versión sigue siendo turno del humano, p. ej. tras tirar) y el asiento renovado.
 // 403 no_seat (sin asiento válido para esta partida) · 404 · 409 not_your_turn | version_conflict | turn_in_progress |
-// lease_expired | game_finished (con currentVersion si se conoce) · 422 illegal_action (con `reason`, el código del
+// lease_expired | game_finished (con currentVersion si se conoce) | turn_expired (el plazo de 60 s de la fase ya
+// había vencido según PostgreSQL: la acción se rechaza y el servidor ha jugado por el humano con la estrategia
+// local; `currentVersion` es la versión nueva y `turnTimer` el plazo de la fase siguiente si le sigue tocando) · 422 illegal_action (con `reason`, el código del
 // motor) · 429/503 límites · 503 human_mode_unavailable (sin GAME_SEAT_SECRET) · 503 storage_unavailable.
 // El asiento solo se renueva tras confirmar la acción (200); nunca en una respuesta de error.
 
@@ -16,6 +19,8 @@ import { scheduleDrain } from "@/lib/chat/schedule";
 import { EngineRejectedActionError } from "@/lib/game/advance";
 import { humanAct } from "@/lib/game/humanAction";
 import { getGamesRepository } from "@/lib/game/repository";
+import { logTurnClockError } from "@/lib/game/turnClockLog";
+import { timerAfterCommit } from "@/lib/game/turnTimer";
 import { readSeatConfig, requestHasSeat, seatCookie, signSeat } from "@/lib/game/seat";
 import { NO_STORE, errorResponse, handleRouteError } from "@/lib/http/responses";
 import { guardAction } from "@/lib/security/guards";
@@ -74,6 +79,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
       repository: getGamesRepository(),
       rollDie: () => randomInt(1, 7), // 1..6, solo en el servidor
       newToken: () => randomUUID(),
+      onTurnClockError: (error) => logTurnClockError(error),
     });
 
     switch (result.kind) {
@@ -81,9 +87,11 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
         const { game, action, events } = result;
         // Como en /advance: si la versión tiene algo que comentar, el chat se procesa tras responder.
         if (isChatCandidate(events, game.version)) scheduleDrain(game.id);
+        // Si le sigue tocando (p. ej., tras tirar), el plazo de 60 s de la fase nueva, desde la confirmación.
+        const turnTimer = timerAfterCommit(game);
         // Solo aquí (acción confirmada) se renueva el asiento: 24 h desde la última acción.
         return Response.json(
-          { id: game.id, version: game.version, status: game.status, winner: game.winner, action, events, state: game.state },
+          { id: game.id, version: game.version, status: game.status, winner: game.winner, action, events, state: game.state, ...(turnTimer ? { turnTimer } : {}) },
           { headers: { ...NO_STORE, "Set-Cookie": seatCookie(signSeat(seat.secret, game.id, nowSec())) } },
         );
       }
@@ -99,6 +107,14 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
         return conflict("lease_expired", "La reserva del turno caducó; no se ha guardado nada.");
       case "not_your_turn":
         return conflict("not_your_turn", "No es tu turno.", result.version);
+      case "turn_expired": {
+        // La acción llegó tarde: no se aplica. La automática ya está confirmada (como en /advance). Sin renovar el
+        // asiento: solo lo renueva una acción del jugador.
+        const { game, events } = result;
+        if (isChatCandidate(events, game.version)) scheduleDrain(game.id);
+        const turnTimer = timerAfterCommit(game);
+        return conflict("turn_expired", "Se acabó tu tiempo: el servidor ha jugado por ti.", game.version, turnTimer ? { turnTimer } : undefined);
+      }
       case "illegal_action":
         return Response.json(
           { error: { code: "illegal_action", message: "Esa jugada no está permitida ahora." }, reason: result.reason, currentVersion: result.version },
@@ -119,9 +135,9 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
 }
 
 /** 409 con la versión actual cuando se conoce (para que el cliente se sincronice). */
-function conflict(code: string, message: string, currentVersion?: number): Response {
+function conflict(code: string, message: string, currentVersion?: number, extra?: Record<string, unknown>): Response {
   return Response.json(
-    { error: { code, message }, ...(currentVersion === undefined ? {} : { currentVersion }) },
+    { error: { code, message }, ...(currentVersion === undefined ? {} : { currentVersion }), ...extra },
     { status: 409, headers: NO_STORE },
   );
 }

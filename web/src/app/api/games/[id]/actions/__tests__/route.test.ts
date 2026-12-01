@@ -75,8 +75,11 @@ describe("POST /api/games/[id]/actions", () => {
     expect(rolled.status).toBe(200);
     expect(rolled.headers.get("cache-control")).toBe("no-store");
     const body = await rolled.json();
-    expect(Object.keys(body).sort()).toEqual(["action", "events", "id", "state", "status", "version", "winner"]);
+    // Tras tirar le sigue tocando al humano: el plazo de 60 s de la fase de mover, desde la confirmación.
+    expect(Object.keys(body).sort()).toEqual(["action", "events", "id", "state", "status", "turnTimer", "version", "winner"]);
     expect(body).toMatchObject({ id, version: 2, status: "playing", winner: null, action: { type: "roll", playerId: HUMAN_ID, value: 5 } });
+    expect(Date.parse(body.turnTimer.deadline) - Date.parse(body.turnTimer.serverTime)).toBe(60_000);
+    expect(body.turnTimer.limitMs).toBe(60_000);
 
     const setCookie = rolled.headers.get("set-cookie")!;
     expect(setCookie).toMatch(/^__Host-parchis_seat=v1\./);
@@ -88,7 +91,32 @@ describe("POST /api/games/[id]/actions", () => {
 
     const moved = await send(id, { expectedVersion: 2, action: { type: "move", pieceIndex: 0 } }, { cookie: seatFor(id) });
     expect(moved.status).toBe(200);
-    expect((await moved.json()).events[0]).toMatchObject({ type: "piece_moved", playerId: HUMAN_ID, pieceIndex: 0 });
+    const movedBody = await moved.json();
+    expect(movedBody.events[0]).toMatchObject({ type: "piece_moved", playerId: HUMAN_ID, pieceIndex: 0 });
+    expect(movedBody).not.toHaveProperty("turnTimer"); // con un 5, el turno pasa a la IA: sin plazo
+  });
+
+  it("plazo vencido: 409 turn_expired con la versión nueva, la jugada automática guardada y sin renovar el asiento", async () => {
+    const id = await newGame();
+    world.clock.now = 60_000; // 60 s después de crear la partida (reloj de la "BD")
+    dieValue = 6;
+    const response = await send(id, roll(1), { cookie: seatFor(id) });
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("set-cookie")).toBeNull();
+    const body = await response.json();
+    expect(body.error.code).toBe("turn_expired");
+    expect(body.currentVersion).toBe(2);
+    // Con un 6 sin fichas fuera, vuelve a tirar: el plazo de la fase siguiente, desde la confirmación.
+    expect(body.turnTimer).toMatchObject({ deadline: new Date(120_000).toISOString(), limitMs: 60_000 });
+    const game = (await world.repository.get(id))!;
+    expect(game.version).toBe(2);
+    expect(game.lastAction).toEqual({ type: "roll", playerId: HUMAN_ID, value: 6 });
+
+    // Justo antes de vencer, la siguiente se acepta como manual (200).
+    world.clock.now = 119_999;
+    dieValue = 3;
+    expect((await send(id, roll(2), { cookie: seatFor(id) })).status).toBe(200);
   });
 
   it("sin asiento, de otra partida, caducado, manipulado o con otro secreto: 403 no_seat sin tocar la partida", async () => {

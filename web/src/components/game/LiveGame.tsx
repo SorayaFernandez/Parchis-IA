@@ -25,8 +25,8 @@ export function LiveGame({
   /** El servidor ha verificado el asiento del jugador humano de esta partida en la carga inicial. */
   seated?: boolean;
 }) {
-  const { view, frame, act, currentVersion, visible } = useLiveGame(initial);
-  const player = usePlayer({ initial, seated, view, act, currentVersion, visible });
+  const { view, frame, act, currentVersion, visible, now } = useLiveGame(initial);
+  const player = usePlayer({ initial, seated, view, act, currentVersion, visible, now });
   const { display } = view;
   // Chat: solo mensajes de versiones que el tablero ya ha terminado de dibujar.
   // Activo si la partida está en curso o si, ya terminada, quedan versiones del chat por procesar.

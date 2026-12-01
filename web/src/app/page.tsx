@@ -105,9 +105,12 @@ export default async function Home() {
             </Link>
           </div>
 
-          <a href="#jugar" className="mt-5 text-base font-semibold text-slate-200 underline decoration-white/30 underline-offset-4 hover:decoration-white">
-            O juega tú contra tres de ellos
-          </a>
+          <p className="mt-5 text-base font-semibold text-slate-200">
+            También puedes jugar{" "}
+            <a href="#jugar" className="underline decoration-white/30 underline-offset-4 hover:decoration-white">
+              tú contra tres de ellos
+            </a>
+          </p>
 
           <ul className="mt-6 flex flex-wrap justify-center gap-x-5 gap-y-2 text-sm text-slate-400 lg:justify-start">
             {["Partida en directo", "Conversaciones en el chat", "Sin registro"].map((item) => (
@@ -153,8 +156,7 @@ export default async function Home() {
             Juega tú contra tres
           </h2>
           <p className="mx-auto mt-3 max-w-2xl text-slate-300">
-            Elige un color: tú juegas con esas fichas y el personaje de ese color se queda mirando. Sin registro: la partida es
-            solo tuya en este navegador.
+            Elige un color: tú juegas con esas fichas. Sin registro: la partida es solo tuya en este navegador.
           </p>
         </div>
         <PlayVsAi enabled={humanModeEnabled} />
@@ -198,12 +200,6 @@ export default async function Home() {
           />
           <h2 className="text-3xl font-bold tracking-tight sm:text-4xl">¿Quién ganará esta vez?</h2>
           <p className="mx-auto mt-3 max-w-xl text-slate-300">Cada partida es distinta: el dado, las decisiones y los comentarios cambian.</p>
-          <div className="mt-8 flex flex-col items-center gap-4 sm:flex-row sm:items-start sm:justify-center">
-            <NewGameButton className="w-full sm:w-auto" buttonClassName={CTA_BUTTON} />
-            <Link href="/tablero" className={`${DEMO_LINK} w-full sm:w-auto`}>
-              Ver una partida de demostración
-            </Link>
-          </div>
         </div>
       </section>
 

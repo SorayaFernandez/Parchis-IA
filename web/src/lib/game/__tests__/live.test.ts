@@ -150,4 +150,18 @@ describe("modelo en directo: respuesta de una acción humana", () => {
     }
     expect(interpretHumanAction(422, { error: { code: "illegal_action" }, reason: 5 }, v1)).not.toHaveProperty("reason");
   });
+
+  it("plazo del turno humano: turnTimer en el 200 y en awaiting_human; turn_expired con la versión nueva", () => {
+    const [v1, v2] = versions(2);
+    const turnTimer = { deadline: "2026-12-01T10:01:00.000Z", serverTime: "2026-12-01T10:00:00.000Z", limitMs: 60_000 };
+    const body = { id: ID, version: 2, status: "playing", winner: null, action: v2.lastAction, events: v2.lastEvents, state: v2.state };
+    expect(interpretAdvance(200, { ...body, turnTimer }, v1)).toMatchObject({ kind: "update", turnTimer });
+    expect(interpretAdvance(200, body, v1)).not.toHaveProperty("turnTimer");
+    expect(interpretAdvance(200, { ...body, turnTimer: { ...turnTimer, deadline: "x" } }, v1)).not.toHaveProperty("turnTimer");
+    expect(interpretAdvance(409, { error: { code: "awaiting_human" }, currentVersion: 1, turnTimer }, v1)).toEqual({ kind: "awaiting_human", currentVersion: 1, turnTimer });
+    expect(interpretHumanAction(409, { error: { code: "turn_expired" }, currentVersion: 3, turnTimer }, v1)).toEqual({
+      kind: "rejected", error: "turn_expired", message: "Se acabó el tiempo: el sistema ha jugado por ti.", resync: true, currentVersion: 3, turnTimer,
+    });
+    expect(interpretHumanAction(409, { error: { code: "turn_expired" }, currentVersion: 3 }, v1)).not.toHaveProperty("turnTimer");
+  });
 });

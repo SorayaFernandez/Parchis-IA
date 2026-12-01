@@ -18,6 +18,7 @@ import {
   type PlayerRole,
 } from "@/lib/game/playerView";
 import type { PlayerViewProps } from "./GameView";
+import { useCountdown } from "./useCountdown";
 
 /** Pausa antes de mover sola la única ficha posible (para que se vea el dado). */
 const AUTO_MOVE_MS = 700;
@@ -39,6 +40,7 @@ export function usePlayer({
   act,
   currentVersion,
   visible,
+  now,
 }: {
   initial: GameResponse;
   seated: boolean;
@@ -47,6 +49,8 @@ export function usePlayer({
   /** Última versión conocida por el controlador en este momento (tras una respuesta, ya resincronizada). */
   currentVersion: () => number;
   visible: boolean;
+  /** Reloj monótono del controlador (para la cuenta atrás del plazo de 60 s). */
+  now: () => number;
 }): PlayerViewProps | undefined {
   const human = isHumanMatch(initial.state);
   const [checkedSeat, setCheckedSeat] = useState<boolean | null>(seated ? true : null);
@@ -69,14 +73,23 @@ export function usePlayer({
 
   const role: PlayerRole = resolveRole({ humanMatch: human, seat: checkedSeat, seatLost });
   const state = view.display.state;
-  const ctx: PlayerContext = { role, awaitingHuman: view.awaitingHuman, acting: view.acting, animating: view.animation !== null };
+  // Plazo de la fase del humano (para quien juega y para quien mira). Agotado: los controles se desactivan.
+  const countdown = useCountdown(human ? view.turnTimer : null, now);
+  const ctx: PlayerContext = {
+    role,
+    awaitingHuman: view.awaitingHuman,
+    acting: view.acting,
+    animating: view.animation !== null,
+    timeUp: countdown?.timeUp ?? false,
+  };
   const latestVersion = view.latest.version;
 
   const perform = useCallback(
     async (intent: HumanIntent) => {
       setNotice(null);
       const result = await act(intent);
-      if (result.ok || result.error === "busy") return;
+      // `turn_expired` sin enviar (el plazo ya llegó a cero aquí): la cuenta atrás ya lo explica.
+      if (result.ok || result.error === "busy" || result.notSent) return;
       if (result.error === "no_seat") setSeatLost(true);
       // Se ata a la versión de después de la respuesta (tras un conflicto, el controlador ya se ha puesto al día):
       // al llegar otra versión, el aviso deja de mostrarse.
@@ -109,12 +122,11 @@ export function usePlayer({
     statusText: playerStatusText(status, PLAYER_NAMES),
     canRoll: canPlayerRoll(state, ctx),
     onRoll: () => void perform({ type: "roll" }),
-    // Sin botones de ficha cuando se mueve sola (una sola jugada o todas equivalentes); el tablero las sigue marcando.
-    pieceChoices: auto === null ? selectable : [],
     onSelectPiece: (pieceIndex) => void perform({ type: "move", pieceIndex }),
     selectablePieces: selectable,
     acting: view.acting,
     finished: view.latest.status === "finished",
     message,
+    countdown,
   };
 }

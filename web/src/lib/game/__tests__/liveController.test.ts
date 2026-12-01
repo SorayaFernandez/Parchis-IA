@@ -8,9 +8,10 @@ import { humanAct, type HumanIntent } from "../humanAction";
 import { decideAction } from "../ai";
 import { toGameResponse, type GameResponse } from "../api";
 import { CHARACTER_IDS } from "../characters";
-import { LOG_SIZE, LiveGameController, type LiveOptions, type RealtimeHandlers, type RealtimeStatus } from "../liveController";
+import { LOG_SIZE, LiveGameController, MAX_NOT_YET, type LiveOptions, type RealtimeHandlers, type RealtimeStatus } from "../liveController";
 import type { StoredGame } from "../schemas";
 import { createMemoryRepository } from "./memoryRepository";
+import { timerAfterCommit } from "../turnTimer";
 import { HUMAN_ID, canHumanRoll, createHumanMatch, humanMovablePieces, isHumanTurn } from "../match";
 
 function toRow(game: StoredGame, lockToken: string | null = null) {
@@ -27,7 +28,10 @@ interface WorldOptions {
   serverMs?: number | ((claim: number) => number);
   /** Retraso de Realtime al entregar cada fila (por defecto, una microtarea). */
   realtimeMs?: number;
-  /** Reloj de la "BD" = reloj falso de Vitest (para que las reservas de 20 s caduquen de verdad). */
+  /**
+   * Reloj de la "BD" = reloj falso de Vitest (para que las reservas de 20 s y los plazos de 60 s del humano caduquen
+   * de verdad). Por defecto, sí en las partidas con humano (`state`) y no en las de los cuatro personajes.
+   */
   realClock?: boolean;
   /** Estado inicial (por defecto, los cuatro personajes). Para el modo humano: `createHumanMatch(color)`. */
   state?: GameState;
@@ -43,7 +47,7 @@ interface Logged {
 }
 
 async function createWorld(opts: WorldOptions = {}) {
-  const memory = createMemoryRepository(opts.realClock ? { get now() { return Date.now(); } } : undefined);
+  const memory = createMemoryRepository((opts.realClock ?? opts.state !== undefined) ? { get now() { return Date.now(); } } : undefined);
   const created = await memory.repository.create(opts.state ?? createGame([...CHARACTER_IDS]));
   const id = created.id;
   const subscribers = new Set<RealtimeHandlers>();
@@ -61,6 +65,8 @@ async function createWorld(opts: WorldOptions = {}) {
   let nextAction: Response | "drop" | null = null;
   /** Retraso del servidor al responder una acción humana (tras confirmarla). */
   let actionMs = 0;
+  /** Dependencias extra del avance (p. ej., espías del selector LLM y del cupo). */
+  let advanceExtra: Partial<Parameters<typeof advanceGame>[2]> = {};
 
   // Realtime: difunde cada fila tras una reserva (misma versión) o una confirmación.
   const broadcast = async () => {
@@ -104,15 +110,18 @@ async function createWorld(opts: WorldOptions = {}) {
         return Response.json({ error: { code: "rate_limited" } }, { status: 429, headers: { "Retry-After": "3" } });
       }
       const { expectedVersion } = JSON.parse(String(init!.body));
-      const result = await advanceGame(id, expectedVersion, { repository, rollDie, newToken: () => `t${++tokens}` });
+      const result = await advanceGame(id, expectedVersion, { repository, rollDie, newToken: () => `t${++tokens}`, ...advanceExtra });
       if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+      // Como la ruta real: `turnTimer` en el 200 si ahora le toca al humano y en el 409 awaiting_human si se conoce.
       if (result.kind === "advanced") {
         const g = result.game;
-        return Response.json({ id: g.id, version: g.version, status: g.status, winner: g.winner, action: result.action, events: result.events, state: g.state });
+        const turnTimer = timerAfterCommit(g);
+        return Response.json({ id: g.id, version: g.version, status: g.status, winner: g.winner, action: result.action, events: result.events, state: g.state, ...(turnTimer ? { turnTimer } : {}) });
       }
       if (result.kind === "not_found") return Response.json({ error: { code: "not_found" } }, { status: 404 });
       const currentVersion = "currentVersion" in result ? result.currentVersion : "version" in result ? result.version : undefined;
-      return Response.json({ error: { code: result.kind }, currentVersion }, { status: 409 });
+      const timer = result.kind === "awaiting_human" && result.timer ? { turnTimer: result.timer } : {};
+      return Response.json({ error: { code: result.kind }, currentVersion, ...timer }, { status: 409 });
     }
     if (method === "POST" && url === `/api/games/${id}/actions`) {
       // Como el endpoint real (fase 2), sin la cookie: aquí se prueba el controlador, no el asiento.
@@ -126,7 +135,12 @@ async function createWorld(opts: WorldOptions = {}) {
       if (forced === "drop") throw new TypeError("fetch failed"); // confirmada, pero la respuesta se pierde
       if (result.kind === "advanced") {
         const g = result.game;
-        return Response.json({ id: g.id, version: g.version, status: g.status, winner: g.winner, action: result.action, events: result.events, state: g.state });
+        const turnTimer = timerAfterCommit(g);
+        return Response.json({ id: g.id, version: g.version, status: g.status, winner: g.winner, action: result.action, events: result.events, state: g.state, ...(turnTimer ? { turnTimer } : {}) });
+      }
+      if (result.kind === "turn_expired") {
+        const turnTimer = timerAfterCommit(result.game);
+        return Response.json({ error: { code: "turn_expired" }, currentVersion: result.game.version, ...(turnTimer ? { turnTimer } : {}) }, { status: 409 });
       }
       if (result.kind === "illegal_action") {
         return Response.json({ error: { code: "illegal_action" }, reason: result.reason, currentVersion: result.version }, { status: 422 });
@@ -148,7 +162,7 @@ async function createWorld(opts: WorldOptions = {}) {
     return () => subscribers.delete(handlers);
   });
 
-  const deps = { fetch: fetch as unknown as typeof globalThis.fetch, subscribe, setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms), clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>) };
+  const deps = { fetch: fetch as unknown as typeof globalThis.fetch, subscribe, now: () => Date.now(), setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms), clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>) };
 
   const responses: Logged[] = [];
   let spectators = 0;
@@ -192,6 +206,7 @@ async function createWorld(opts: WorldOptions = {}) {
     setHumanDie: (die: (() => number) | null) => (humanDie = die),
     setNextAction: (response: Response | "drop" | null) => (nextAction = response),
     setActionMs: (ms: number) => (actionMs = ms),
+    setAdvanceExtra: (extra: Partial<Parameters<typeof advanceGame>[2]>) => (advanceExtra = extra),
     /** Acción humana hecha desde «otra pestaña» (directamente en el servidor; llega por Realtime). */
     serverAct: (intent: HumanIntent, die = () => 5) =>
       humanAct(id, memory.rows.get(id)!.game.version, intent, { repository, rollDie: die, newToken: () => `o${++tokens}` }),
@@ -729,13 +744,15 @@ describe("LiveGameController: partidas con jugador humano", () => {
     expect(await controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "stopped" });
   });
 
-  it("turno del humano: no pide /advance (ni periódicamente) y queda esperando su acción", async () => {
+  it("turno del humano: un solo /advance para conocer el plazo y ninguno más hasta que vence (sin peticiones periódicas)", async () => {
     const world = await createWorld({ state: createHumanMatch("pink") }); // empieza el humano
     const { controller } = player(world);
     controller.start();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(advancePosts(world)).toBe(0);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(advancePosts(world)).toBe(1);
+    expect(world.responses.filter((r) => r.code === "awaiting_human")).toHaveLength(1);
     expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    expect(controller.getSnapshot().turnTimer).toMatchObject({ version: 1, limitMs: 60_000, expired: false });
     expect(controller.getSnapshot().connection.kind).toBe("live");
     expect(world.serverVersion()).toBe(1);
     controller.stop();
@@ -749,7 +766,7 @@ describe("LiveGameController: partidas con jugador humano", () => {
     world.setRealtime(false);
     const { controller } = player(world, stale);
     controller.start();
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(59_000); // antes de que venza el plazo (a los 60 s el servidor jugaría)
     expect(world.responses.filter((r) => r.code === "awaiting_human")).toHaveLength(1);
     expect(advancePosts(world)).toBe(1);
     expect(controller.getSnapshot().display.state.turn).toBe(HUMAN_ID);
@@ -819,7 +836,10 @@ describe("LiveGameController: partidas con jugador humano", () => {
     const ok200 = world.responses.filter((r) => r.method === "POST" && r.status === 200).length;
     expect(ok200).toBe(final - 1); // cada versión, una sola acción (IA o humana)
     expect(acted).toBe(actionPosts(world));
-    expect(world.responses.some((r) => r.code === "awaiting_human")).toBe(false); // nunca se pidió en su turno
+    // En su turno solo se pregunta el plazo si no se conoce: al empezar (rosa). El resto llega en los 200 propios.
+    // (Si el jugador actúa enseguida, el sondeo se cancela y no llega a responder.)
+    expect(world.responses.filter((r) => r.code === "awaiting_human").length).toBeLessThanOrEqual(color === "pink" ? 1 : 0);
+    expect(world.responses.some((r) => r.code === "turn_expired")).toBe(false);
     // Terminada: ninguna petición más.
     const requests = world.requests.length;
     await vi.advanceTimersByTimeAsync(30_000);
@@ -836,7 +856,7 @@ describe("LiveGameController: partidas con jugador humano", () => {
     await world.repository.claim(world.id, 1, "otra-pestaña");
     await world.memory.repository.release(world.id, "otra-pestaña");
     await vi.advanceTimersByTimeAsync(5000);
-    expect(advancePosts(world)).toBe(0);
+    expect(advancePosts(world)).toBe(1); // solo el sondeo del plazo al empezar
 
     const other = await world.serverAct({ type: "roll" }, () => 2); // sin movimientos: turno de la IA
     expect(other.kind).toBe("advanced");
@@ -971,7 +991,7 @@ describe("LiveGameController: partidas con jugador humano", () => {
     expect(gets(world.responses)).toBe(getsBefore + 2);
     expect(controller.getSnapshot().awaitingHuman).toBe(true);
     expect(world.serverVersion()).toBe(1);
-    expect(advancePosts(world)).toBe(0);
+    expect(advancePosts(world)).toBe(1); // solo el sondeo del plazo al empezar
     controller.stop();
   });
 
@@ -994,5 +1014,463 @@ describe("LiveGameController: partidas con jugador humano", () => {
     expect(steps).toHaveLength(shownSteps);
     expect(controller.getSnapshot()).toBe(view); // la respuesta cancelada no toca la vista
     expect(world.subscribers.size).toBe(0);
+  });
+});
+
+describe("LiveGameController: plazo de 60 s del turno humano", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  type World = Awaited<ReturnType<typeof createWorld>>;
+  const advancePosts = (world: World) => world.requests.filter((r) => r === `POST /api/games/${world.id}/advance`).length;
+  const actionPosts = (world: World) => world.requests.filter((r) => r === `POST /api/games/${world.id}/actions`).length;
+  const remaining = (controller: LiveGameController) => {
+    const timer = controller.getSnapshot().turnTimer;
+    return timer ? timer.deadlineAt - controller.now() : null;
+  };
+  const game = (world: World) => world.memory.rows.get(world.id)!.game;
+  /** Humano (rosa) con dos fichas en el recorrido: con un 3, dos jugadas posibles; con un 6, mueve y repite. */
+  const twoOnTrack = () => {
+    const state = createHumanMatch("pink");
+    const human = state.players.find((p) => p.id === HUMAN_ID)!;
+    human.pieces[0] = { ...human.pieces[0], state: "track", steps: 5 };
+    human.pieces[1] = { ...human.pieces[1], state: "track", steps: 20 };
+    return state;
+  };
+
+  it("cuenta atrás inicial de 60 s, con el plazo del servidor (deadline − serverTime), visible también para quien mira", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const a = world.spectator(undefined, { name: "jugador" });
+    const b = world.spectator(undefined, { name: "espectador" });
+    a.controller.start();
+    b.controller.start();
+    await vi.advanceTimersByTimeAsync(20);
+    for (const { controller } of [a, b]) {
+      expect(controller.getSnapshot().turnTimer).toMatchObject({ version: 1, limitMs: 60_000, expired: false });
+      expect(remaining(controller)).toBeGreaterThan(59_900);
+      expect(remaining(controller)).toBeLessThanOrEqual(60_000);
+    }
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(remaining(a.controller)).toBeLessThanOrEqual(45_000);
+    expect(advancePosts(world)).toBe(2); // un sondeo por pestaña, y nada más
+    a.controller.stop();
+    b.controller.stop();
+  });
+
+  it("al lanzar el dado, 60 s nuevos para mover (de la respuesta, sin volver a preguntar); al mover y repetir, otros 60 s", async () => {
+    const world = await createWorld({ state: twoOnTrack() });
+    const { controller } = world.spectator();
+    controller.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(remaining(controller)).toBe(50_000);
+    world.setHumanDie(() => 6);
+    expect(await controller.act({ type: "roll" })).toEqual({ ok: true, version: 2 });
+    expect(controller.getSnapshot().turnTimer).toMatchObject({ version: 2, expired: false });
+    expect(remaining(controller)).toBe(60_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const posts = advancePosts(world);
+    expect(await controller.act({ type: "move", pieceIndex: 1 })).toEqual({ ok: true, version: 3 });
+    // Con un 6, vuelve a tirar: fase nueva con su plazo completo.
+    expect(isHumanTurn(game(world).state)).toBe(true);
+    expect(controller.getSnapshot().turnTimer).toMatchObject({ version: 3 });
+    expect(remaining(controller)).toBe(60_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(advancePosts(world)).toBe(posts);
+    controller.stop();
+  });
+
+  it("vencimiento de la tirada: a los 60 s se pide /advance y el servidor tira por el humano; antes, nada", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = world.spectator();
+    let sawExpired = false;
+    const actions = new Map<number, unknown>();
+    controller.subscribe(() => {
+      const view = controller.getSnapshot();
+      sawExpired ||= view.turnTimer?.expired === true;
+      actions.set(view.latest.version, view.latest.lastAction);
+    });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(59_990);
+    expect(advancePosts(world)).toBe(1); // solo el sondeo
+    expect(world.serverVersion()).toBe(1);
+    expect(sawExpired).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(sawExpired).toBe(true); // «Se acabó el tiempo…» mientras responde el servidor
+    await runUntil(() => world.serverVersion() >= 2 && controller.getSnapshot().latest.version >= 2);
+    expect(actions.get(2)).toMatchObject({ type: "roll", playerId: HUMAN_ID });
+    expect(advancePosts(world)).toBeGreaterThanOrEqual(2); // el sondeo y el del vencimiento (después, la IA)
+    expect(world.responses.filter((r) => r.method === "POST" && r.expected === 1 && r.status === 200)).toHaveLength(1);
+    expect(actionPosts(world)).toBe(0); // el navegador nunca juega: lo hace el servidor
+    controller.stop();
+  });
+
+  it("vencimiento del movimiento: el servidor mueve con la estrategia local (la misma jugada que decideAction)", async () => {
+    const world = await createWorld({ state: twoOnTrack() });
+    const { controller } = world.spectator();
+    controller.start();
+    await vi.advanceTimersByTimeAsync(10);
+    world.setHumanDie(() => 3);
+    expect((await controller.act({ type: "roll" })).ok).toBe(true);
+    const before = game(world).state;
+    expect(humanMovablePieces(before).length).toBeGreaterThanOrEqual(2);
+    // Realtime: se guarda la acción de cada versión para comprobar la de la versión 3.
+    const actions = new Map<number, unknown>();
+    controller.subscribe(() => actions.set(controller.getSnapshot().latest.version, controller.getSnapshot().latest.lastAction));
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(world.serverVersion()).toBe(2);
+    await runUntil(() => world.serverVersion() >= 3);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(actions.get(3)).toEqual(decideAction(before, () => 1));
+    controller.stop();
+  });
+
+  it("recargar no reinicia el plazo: la página nueva pregunta y recibe el plazo original", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const first = world.spectator();
+    first.controller.start();
+    await vi.advanceTimersByTimeAsync(35_000);
+    first.controller.stop(); // recarga
+    const reloaded = world.spectator(); // con la partida tal como la da el servidor
+    reloaded.controller.start();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(remaining(reloaded.controller)).toBeLessThanOrEqual(25_000);
+    expect(remaining(reloaded.controller)).toBeGreaterThan(24_900);
+    await vi.advanceTimersByTimeAsync(24_000);
+    expect(world.serverVersion()).toBe(1);
+    await runUntil(() => world.serverVersion() >= 2, 2_000);
+    reloaded.controller.stop();
+  });
+
+  it("dos pestañas: las dos piden el avance al vencer y el servidor solo aplica uno (sin acciones duplicadas)", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const tabs = [world.spectator(), world.spectator()];
+    tabs.forEach((t) => t.controller.start());
+    await vi.advanceTimersByTimeAsync(60_000 + 50);
+    const human200 = world.responses.filter((r) => r.method === "POST" && r.expected === 1 && r.status === 200);
+    expect(human200).toHaveLength(1);
+    expect(world.responses.filter((r) => r.method === "POST" && r.expected === 1 && r.status === 409).length).toBeGreaterThanOrEqual(2); // los dos sondeos y la que pierde
+    await vi.advanceTimersByTimeAsync(2_000);
+    for (const { controller } of tabs) expect(controller.getSnapshot().latest.version).toBe(world.serverVersion());
+    tabs.forEach((t) => t.controller.stop());
+  });
+
+  it("pestaña oculta: no pide nada al vencer; al volver se pone al día y el servidor juega", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = world.spectator();
+    controller.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    controller.setVisible(false);
+    const before = world.requests.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(world.requests.length).toBe(before);
+    expect(world.serverVersion()).toBe(1);
+    controller.setVisible(true);
+    await runUntil(() => world.serverVersion() >= 2, 5_000);
+    controller.stop();
+  });
+
+  it("sin red al vencer: reintenta con espera creciente y, al volver la red, se pone al día y el servidor juega", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = world.spectator();
+    controller.start();
+    await vi.advanceTimersByTimeAsync(50_000);
+    world.setOffline(true);
+    const before = world.requests.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    const tries = world.requests.length - before;
+    expect(tries).toBeGreaterThan(0);
+    expect(tries).toBeLessThan(8); // 1, 2, 4, 8… s: sin bucle
+    expect(controller.getSnapshot().connection.kind).toBe("retrying");
+    world.setOffline(false);
+    controller.networkRestored();
+    await runUntil(() => world.serverVersion() >= 2, 3_000);
+    controller.stop();
+  });
+
+  it("el servidor dice que aún no ha vencido: recalcula, reintenta como mucho cada segundo y, agotados, olvida el plazo y pasa a 15 s", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    // Servidor que siempre dice «todavía no, faltan 200 ms» (p. ej., relojes desajustados).
+    const original = world.fetch.getMockImplementation()!;
+    const advanceTimes: number[] = [];
+    world.fetch.mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/advance")) {
+        advanceTimes.push(Date.now());
+        return Response.json(
+          { error: { code: "awaiting_human" }, currentVersion: 1, turnTimer: { deadline: new Date(Date.now() + 200).toISOString(), serverTime: new Date(Date.now()).toISOString(), limitMs: 60_000 } },
+          { status: 409 },
+        );
+      }
+      return original(input, init);
+    });
+    const { controller } = world.spectator(undefined, { options: { humanSlowRetryMs: 15_000 } });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    // El sondeo y MAX_NOT_YET peticiones de vencimiento, separadas al menos 1 s.
+    expect(advanceTimes).toHaveLength(1 + MAX_NOT_YET);
+    for (let i = 2; i < advanceTimes.length; i++) expect(advanceTimes[i] - advanceTimes[i - 1]).toBeGreaterThanOrEqual(1_000);
+    // Sin plazo fiable: no se muestra uno vencido ni se bloquean los controles (fail-open).
+    expect(controller.getSnapshot().turnTimer).toBeNull();
+    // Después, un intento cada 15 s; nunca abandona el turno.
+    await vi.advanceTimersByTimeAsync(60_000);
+    const slow = advanceTimes.slice(1 + MAX_NOT_YET);
+    expect(slow.length).toBeGreaterThanOrEqual(4);
+    expect(slow.length).toBeLessThanOrEqual(5);
+    for (let i = 1; i < slow.length; i++) expect(slow[i] - slow[i - 1]).toBeGreaterThanOrEqual(15_000);
+    expect(controller.getSnapshot().turnTimer).toBeNull();
+    controller.stop();
+  });
+
+  it("otra reserva en curso al vencer (409 turn_in_progress): espera la versión y vuelve a intentarlo cuando se libera", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = world.spectator();
+    controller.start();
+    await vi.advanceTimersByTimeAsync(59_000);
+    await world.repository.claim(world.id, 1, "otro-proceso"); // reserva de 20 s que nadie confirma
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(world.responses.some((r) => r.code === "turn_in_progress")).toBe(true);
+    await runUntil(() => world.serverVersion() >= 2, 40_000);
+    expect(advancePosts(world)).toBeLessThan(12);
+    controller.stop();
+  });
+
+  it("acción manual tras llegar a cero en este navegador: no se envía; tarde desde una pestaña oculta: 409 turn_expired", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = world.spectator();
+    controller.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    // Oculta, el controlador no pide el avance; el humano actúa tarde.
+    controller.setVisible(false);
+    await vi.advanceTimersByTimeAsync(40_000);
+    world.setHumanDie(() => 6);
+    const late = await controller.act({ type: "roll" });
+    expect(late).toMatchObject({ ok: false, error: "turn_expired" });
+    expect(late.ok === false && late.notSent).toBeUndefined();
+    expect(game(world).version).toBe(2); // el servidor jugó por él (la tirada automática)
+    expect(actionPosts(world)).toBe(1);
+    controller.stop();
+
+    // En otra partida, el plazo llega a cero aquí: la vista pasa a «agotado» y la acción ya no se envía.
+    const other = await createWorld({ state: createHumanMatch("pink"), serverMs: 500 }); // el servidor tarda en confirmar
+    const tab = other.spectator();
+    tab.controller.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(tab.controller.getSnapshot().turnTimer?.expired).toBe(true);
+    expect(await tab.controller.act({ type: "roll" })).toMatchObject({ ok: false, error: "turn_expired", notSent: true });
+    expect(actionPosts(other)).toBe(0);
+    await runUntil(() => other.serverVersion() >= 2, 2_000);
+    tab.controller.stop();
+  });
+
+  it("las acciones automáticas no llaman al selector LLM ni consumen su cupo", async () => {
+    const world = await createWorld({ state: twoOnTrack() });
+    const selectTurns: string[] = [];
+    const quotaTurns: string[] = [];
+    world.setAdvanceExtra({
+      moveSelector: { select: async (state) => (selectTurns.push(state.turn), { ok: false, error: new Error("x") as never }), isAvailable: () => true },
+      moveQuota: { tryConsume: async () => (quotaTurns.push(game(world).state.turn), { kind: "exhausted" }) as never },
+    });
+    const { controller } = world.spectator();
+    controller.start();
+    await vi.advanceTimersByTimeAsync(10);
+    world.setHumanDie(() => 3);
+    await controller.act({ type: "roll" }); // dos jugadas posibles: el selector se consultaría si fuera un personaje
+    await runUntil(() => world.serverVersion() >= 3, 70_000); // movimiento automático
+    expect(selectTurns).not.toContain(HUMAN_ID);
+    expect(quotaTurns).not.toContain(HUMAN_ID);
+    controller.stop();
+  });
+
+  it("partidas entre personajes: sin plazo, sin sondeos ni awaiting_human", async () => {
+    const world = await createWorld();
+    const { controller } = world.spectator();
+    let everTimer = false;
+    controller.subscribe(() => (everTimer ||= controller.getSnapshot().turnTimer !== null));
+    controller.start();
+    await runUntil(() => world.serverVersion() >= 40);
+    controller.stop();
+    expect(everTimer).toBe(false);
+    expect(world.responses.some((r) => r.code === "awaiting_human" || r.code === "turn_expired")).toBe(false);
+    expect(world.memory.calls.turnClock).toBe(0);
+  });
+});
+
+describe("LiveGameController: plazo humano sin bloqueo (reloj caído, reintento lento y recuperación)", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  type World = Awaited<ReturnType<typeof createWorld>>;
+  const advanceCount = (world: World) => world.requests.filter((r) => r === `POST /api/games/${world.id}/advance`).length;
+  const remaining = (controller: LiveGameController) => {
+    const timer = controller.getSnapshot().turnTimer;
+    return timer ? timer.deadlineAt - controller.now() : null;
+  };
+  const SLOW: LiveOptions = { humanSlowRetryMs: 15_000 };
+
+  it("reloj caído al vencer: olvida el plazo vencido, los controles no se bloquean y la acción manual se acepta", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const { controller } = world.spectator(undefined, { options: SLOW });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(controller.getSnapshot().turnTimer).not.toBeNull();
+    world.memory.failures.turnClock = true; // game_turn_clock falla
+    await vi.advanceTimersByTimeAsync(30_100); // vence: el servidor responde awaiting_human sin plazo
+    expect(world.serverVersion()).toBe(1); // nadie juega por el humano sin saber que ha vencido
+    expect(controller.getSnapshot().turnTimer).toBeNull(); // nada de «0 s» ni «Se acabó el tiempo»
+    expect(controller.getSnapshot().awaitingHuman).toBe(true);
+    world.setHumanDie(() => 5);
+    expect(await controller.act({ type: "roll" })).toEqual({ ok: true, version: 2 }); // fail-open, como el servidor
+    controller.stop();
+  });
+
+  it("reloj caído desde el principio: sondeo cada 15 s; al volver, recupera el plazo real sin reiniciarlo", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    world.memory.failures.turnClock = true;
+    const { controller } = world.spectator(undefined, { options: SLOW });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(advanceCount(world)).toBe(1); // el sondeo inicial, sin respuesta útil
+    expect(controller.getSnapshot().turnTimer).toBeNull();
+    world.memory.failures.turnClock = false; // el reloj vuelve
+    await vi.advanceTimersByTimeAsync(1_100); // a los 15 s, nuevo sondeo
+    expect(advanceCount(world)).toBe(2);
+    // El plazo original: quedan unos 45 s, no 60.
+    expect(remaining(controller)).toBeGreaterThan(44_000);
+    expect(remaining(controller)).toBeLessThanOrEqual(45_000);
+    await runUntil(() => world.serverVersion() >= 2, 50_000); // y al vencer, el servidor juega
+    controller.stop();
+  });
+
+  it("reloj caído al vencer y recuperado después: el siguiente sondeo lento deja que el servidor juegue (sin LLM ni cupo)", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const selectTurns: string[] = [];
+    const quotaTurns: string[] = [];
+    world.setAdvanceExtra({
+      moveSelector: { select: async (state) => (selectTurns.push(state.turn), { ok: false, error: new Error("x") as never }), isAvailable: () => true },
+      moveQuota: { tryConsume: async () => (quotaTurns.push(world.memory.rows.get(world.id)!.game.state.turn), { kind: "exhausted" }) as never },
+    });
+    const { controller } = world.spectator(undefined, { options: SLOW });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(59_000);
+    world.memory.failures.turnClock = true;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(world.serverVersion()).toBe(1);
+    world.memory.failures.turnClock = false;
+    await runUntil(() => world.serverVersion() >= 2, 16_000);
+    expect(selectTurns).not.toContain(HUMAN_ID);
+    expect(quotaTurns).not.toContain(HUMAN_ID);
+    controller.stop();
+  });
+
+  it("pestaña oculta o sin red: el reintento lento se detiene; al volver, primero GET y después /advance", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    world.memory.failures.turnClock = true;
+    const { controller } = world.spectator(undefined, { options: SLOW });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    controller.setVisible(false);
+    let before = world.requests.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(world.requests.length).toBe(before);
+    controller.setVisible(true);
+    await vi.advanceTimersByTimeAsync(100);
+    let next = world.requests.slice(before);
+    expect(next[0]).toBe(`GET /api/games/${world.id}`); // reconciliar primero
+    expect(next).toContain(`POST /api/games/${world.id}/advance`); // y enseguida (sin esperar 15 s) se pregunta
+    expect(next.indexOf(`POST /api/games/${world.id}/advance`)).toBeGreaterThan(0);
+
+    controller.networkLost();
+    before = world.requests.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(world.requests.length).toBe(before);
+    controller.networkRestored();
+    await vi.advanceTimersByTimeAsync(100);
+    next = world.requests.slice(before);
+    expect(next[0]).toBe(`GET /api/games/${world.id}`);
+    expect(next.indexOf(`POST /api/games/${world.id}/advance`)).toBeGreaterThan(0);
+    controller.stop();
+  });
+
+  it("Realtime reconectado: reinicia el ciclo (sin esperar los 15 s) tras reconciliar con GET", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    world.memory.failures.turnClock = true;
+    const { controller } = world.spectator(undefined, { options: SLOW });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(2_000);
+    world.memory.failures.turnClock = false;
+    world.emitStatus("CLOSED");
+    const before = world.requests.length;
+    world.emitStatus("SUBSCRIBED");
+    await vi.advanceTimersByTimeAsync(100);
+    const next = world.requests.slice(before);
+    expect(next[0]).toBe(`GET /api/games/${world.id}`);
+    expect(next.indexOf(`POST /api/games/${world.id}/advance`)).toBeGreaterThan(0);
+    expect(remaining(controller)).toBeGreaterThan(57_000); // plazo real recuperado
+    controller.stop();
+  });
+
+  it("nunca hay dos peticiones de una pestaña a la vez (servidor lento, reloj que falla y vuelve, acciones)", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink"), serverMs: 400 });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const original = world.fetch.getMockImplementation()!;
+    world.fetch.mockImplementation(async (input, init) => {
+      const post = init?.method === "POST";
+      if (post) maxInFlight = Math.max(maxInFlight, ++inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return await original(input, init);
+      } finally {
+        if (post) inFlight--;
+      }
+    });
+    const { controller } = world.spectator(undefined, { options: SLOW });
+    controller.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    world.memory.failures.turnClock = true;
+    await vi.advanceTimersByTimeAsync(45_000);
+    world.memory.failures.turnClock = false;
+    controller.setVisible(false);
+    controller.setVisible(true);
+    controller.networkRestored();
+    await runUntil(() => world.serverVersion() >= 4, 60_000);
+    expect(maxInFlight).toBe(1);
+    controller.stop();
+  });
+
+  it("dos pestañas con el reloj caído y luego recuperado: una sola acción automática", async () => {
+    const world = await createWorld({ state: createHumanMatch("pink") });
+    const tabs = [world.spectator(undefined, { options: SLOW }), world.spectator(undefined, { options: SLOW })];
+    tabs.forEach((t) => t.controller.start());
+    await vi.advanceTimersByTimeAsync(50_000);
+    world.memory.failures.turnClock = true;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(world.serverVersion()).toBe(1);
+    world.memory.failures.turnClock = false;
+    await runUntil(() => world.serverVersion() >= 2, 20_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(world.responses.filter((r) => r.method === "POST" && r.expected === 1 && r.status === 200)).toHaveLength(1);
+    for (const { controller } of tabs) expect(controller.getSnapshot().latest.version).toBe(world.serverVersion());
+    tabs.forEach((t) => t.controller.stop());
+  });
+
+  it("partidas entre personajes: ni sondeos ni plazo, también al perder y recuperar red, pestaña o Realtime", async () => {
+    const world = await createWorld();
+    const { controller } = world.spectator();
+    let everTimer = false;
+    controller.subscribe(() => (everTimer ||= controller.getSnapshot().turnTimer !== null));
+    controller.start();
+    await runUntil(() => world.serverVersion() >= 10);
+    controller.networkLost();
+    controller.networkRestored();
+    controller.setVisible(false);
+    controller.setVisible(true);
+    world.emitStatus("CLOSED");
+    world.emitStatus("SUBSCRIBED");
+    await runUntil(() => world.serverVersion() >= 25);
+    controller.stop();
+    expect(everTimer).toBe(false);
+    expect(world.responses.some((r) => r.code === "awaiting_human" || r.code === "turn_expired")).toBe(false);
+    expect(world.memory.calls.turnClock).toBe(0);
   });
 });
