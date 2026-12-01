@@ -11,6 +11,10 @@ vi.mock("@/lib/game/repository", async (importOriginal) => {
   return { ...original, getGamesRepository: () => ({ create, get: vi.fn() }) };
 });
 
+// La bienvenida del modo humano se guarda con su propio módulo (aquí, un espía).
+const insertWelcome = vi.fn();
+vi.mock("@/lib/chat/welcomeStore", () => ({ getWelcomeWriter: () => ({ insert: (...args: unknown[]) => insertWelcome(...args) }) }));
+
 const { POST } = await import("../route");
 const { GameRepositoryError } = await import("@/lib/game/repository");
 const { SupabaseEnvError } = await import("@/lib/supabase/env");
@@ -23,7 +27,45 @@ const post = (body?: string) => POST(new Request("http://localhost/api/games", {
 describe("POST /api/games", () => {
   beforeEach(() => {
     create.mockReset();
+    insertWelcome.mockReset().mockResolvedValue(undefined);
     vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("modo humano: un personaje que juega saluda una sola vez, al crear la partida; IA contra IA, nunca", async () => {
+    vi.stubEnv("GAME_SEAT_SECRET", "s".repeat(64));
+    try {
+      create.mockImplementation(async (state) => ({ id: ID, version: 1, state }));
+      for (const color of COLORS) {
+        insertWelcome.mockClear();
+        const response = await post(JSON.stringify({ mode: "human", color }));
+        expect(response.status).toBe(201);
+        expect(insertWelcome).toHaveBeenCalledTimes(1);
+        const [gameId, message] = insertWelcome.mock.calls[0];
+        expect(gameId).toBe(ID);
+        const rivals = createHumanMatch(color).players.map((p) => p.id).filter((id) => id !== "human");
+        expect(rivals).toContain(message.character_id);
+        expect(message).toMatchObject({ version: 1, seq: 0, trigger: "ambient", source: "local" });
+      }
+      insertWelcome.mockClear();
+      expect((await post("{}")).status).toBe(201);
+      expect(insertWelcome).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("modo humano: si falla guardar la bienvenida, la partida se crea igual (201 con asiento) y se registra", async () => {
+    vi.stubEnv("GAME_SEAT_SECRET", "s".repeat(64));
+    try {
+      create.mockImplementation(async (state) => ({ id: ID, version: 1, state }));
+      insertWelcome.mockRejectedValue(new Error("BD caída"));
+      const response = await post(JSON.stringify({ mode: "human", color: "green" }));
+      expect(response.status).toBe(201);
+      expect(response.headers.get("set-cookie")).toContain("__Host-parchis_seat=");
+      expect(console.error).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("CSRF: acepta la propia aplicación; 403 con un origen externo o cross-site y 415 sin JSON, sin crear nada", async () => {

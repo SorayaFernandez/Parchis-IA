@@ -3,10 +3,16 @@
 // - `{ "mode": "human", "color": "pink" | "purple" | "green" | "blue" }`: el jugador humano con ese color contra
 //   los otros tres personajes (el del color elegido no participa). Respuesta 201: { id, version } y la cookie
 //   del asiento (`__Host-parchis_seat`, HttpOnly, Secure, SameSite=Strict), que sustituye a cualquier asiento
-//   anterior. Sin `GAME_SEAT_SECRET` válido: 503 `human_mode_unavailable`, sin crear nada.
+//   anterior. Sin `GAME_SEAT_SECRET` válido: 503 `human_mode_unavailable`, sin crear nada. Al crearla, uno de los tres
+//   personajes saluda en el chat (frase local, una sola vez; ver `lib/chat/welcome.ts`). Si eso falla, la partida
+//   se crea igual (sin bienvenida).
 // Cualquier otro cuerpo (campos de más, otro modo, color no válido): 400.
 
+import { randomInt } from "node:crypto";
 import { z } from "zod";
+import { logChatError } from "@/lib/chat/log";
+import { chooseWelcome } from "@/lib/chat/welcome";
+import { getWelcomeWriter } from "@/lib/chat/welcomeStore";
 import { COLORS, createGame, type Color } from "@/lib/engine";
 import { CHARACTER_IDS } from "@/lib/game/characters";
 import { createHumanMatch } from "@/lib/game/match";
@@ -69,6 +75,7 @@ export async function POST(request: Request) {
       return errorResponse(503, "human_mode_unavailable", "El modo de juego contra la IA no está disponible ahora mismo.");
     }
     const game = await getGamesRepository().create(createHumanMatch(body.color));
+    await postWelcome(game.id, game.state);
     const token = signSeat(seat.secret, game.id, Math.floor(Date.now() / 1000));
     return Response.json(
       { id: game.id, version: game.version },
@@ -76,5 +83,18 @@ export async function POST(request: Request) {
     );
   } catch (error) {
     return handleRouteError("POST /api/games", error);
+  }
+}
+
+/**
+ * Saludo de uno de los tres personajes al empezar (frase local: sin LLM ni Upstash). Se guarda antes de responder,
+ * así la página de la partida ya lo trae. Nunca impide crear la partida: un fallo solo se registra.
+ */
+async function postWelcome(gameId: string, state: Parameters<typeof chooseWelcome>[0]) {
+  try {
+    const message = chooseWelcome(state, () => randomInt(0, 2 ** 32) / 2 ** 32);
+    if (message) await getWelcomeWriter().insert(gameId, message);
+  } catch (error) {
+    logChatError("bienvenida", error);
   }
 }
