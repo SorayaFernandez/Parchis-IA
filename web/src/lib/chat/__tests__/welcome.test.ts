@@ -37,8 +37,37 @@ describe("bienvenida: quién y qué", () => {
     expect(texts.size).toBeGreaterThanOrEqual(10);
   });
 
-  it("partidas entre personajes: sin bienvenida", () => {
-    expect(chooseWelcome(createGame([...CHARACTER_IDS]), () => 0.5)).toBeNull();
+  it("partidas entre personajes: saluda uno de los cuatro, al azar, con una de sus propias frases", () => {
+    const state = createGame([...CHARACTER_IDS]);
+    const random = createSeededRandom(11);
+    const speakers = new Map<string, number>();
+    for (let i = 0; i < 400; i++) {
+      const message = chooseWelcome(state, random)!;
+      expect(NewChatMessageSchema.safeParse(message).success).toBe(true);
+      expect(message).toMatchObject({ version: WELCOME_VERSION, seq: WELCOME_SEQ, trigger: "ambient", reply_to_seq: null, source: "local" });
+      expect(CHARACTER_IDS).toContain(message.character_id);
+      expect(WELCOME_LINES[message.character_id]).toContain(message.text); // la frase es del personaje que habla
+      speakers.set(message.character_id, (speakers.get(message.character_id) ?? 0) + 1);
+    }
+    // Los cuatro pueden saludar, con un reparto parecido (al azar uniforme).
+    expect([...speakers.keys()].sort()).toEqual([...CHARACTER_IDS].sort());
+    for (const n of speakers.values()) expect(n).toBeGreaterThan(60);
+  });
+
+  it("modo humano sin cambios: con el mismo azar elige exactamente igual que antes (entre los tres rivales)", () => {
+    // Regla anterior: elegir con el primer número entre los personajes que juegan (en el orden del estado) y con el
+    // segundo la frase. Se reproduce aquí a mano y se compara con `chooseWelcome`.
+    for (const color of COLORS) {
+      const state = createHumanMatch(color);
+      const rivals = state.players.map((p) => p.id).filter((id) => id !== HUMAN_ID);
+      for (const [a, b] of [[0, 0], [0.34, 0.5], [0.67, 0.99], [0.999, 0.26]]) {
+        const values = [a, b];
+        const message = chooseWelcome(state, () => values.shift()!)!;
+        const speaker = rivals[Math.floor(a * 3)];
+        expect(message.character_id).toBe(speaker);
+        expect(message.text).toBe(WELCOME_LINES[speaker][Math.floor(b * WELCOME_LINES[speaker].length)]);
+      }
+    }
   });
 
   it("azar fuera de rango (1, negativo, NaN): sigue eligiendo un personaje y una frase válidos", () => {

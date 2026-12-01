@@ -15,6 +15,10 @@ vi.mock("@/lib/game/repository", async (importOriginal) => {
 const insertWelcome = vi.fn();
 vi.mock("@/lib/chat/welcomeStore", () => ({ getWelcomeWriter: () => ({ insert: (...args: unknown[]) => insertWelcome(...args) }) }));
 
+// El registro real escribe como mucho una vez por minuto por tipo: aquí se espía cada llamada.
+const logChatError = vi.fn();
+vi.mock("@/lib/chat/log", () => ({ logChatError: (...args: unknown[]) => logChatError(...args) }));
+
 const { POST } = await import("../route");
 const { GameRepositoryError } = await import("@/lib/game/repository");
 const { SupabaseEnvError } = await import("@/lib/supabase/env");
@@ -28,10 +32,11 @@ describe("POST /api/games", () => {
   beforeEach(() => {
     create.mockReset();
     insertWelcome.mockReset().mockResolvedValue(undefined);
+    logChatError.mockReset();
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
-  it("modo humano: un personaje que juega saluda una sola vez, al crear la partida; IA contra IA, nunca", async () => {
+  it("modo humano: un personaje que juega saluda una sola vez, al crear la partida", async () => {
     vi.stubEnv("GAME_SEAT_SECRET", "s".repeat(64));
     try {
       create.mockImplementation(async (state) => ({ id: ID, version: 1, state }));
@@ -46,12 +51,44 @@ describe("POST /api/games", () => {
         expect(rivals).toContain(message.character_id);
         expect(message).toMatchObject({ version: 1, seq: 0, trigger: "ambient", source: "local" });
       }
-      insertWelcome.mockClear();
-      expect((await post("{}")).status).toBe(201);
-      expect(insertWelcome).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("IA contra IA: uno de los cuatro saluda una sola vez al crear la partida (versión 1), con cuerpo vacío o {}", async () => {
+    create.mockImplementation(async (state) => ({ id: ID, version: 1, state }));
+    const speakers = new Set<string>();
+    for (let i = 0; i < 60; i++) {
+      insertWelcome.mockClear();
+      const response = await post(i % 2 ? "{}" : undefined);
+      expect(response.status).toBe(201);
+      expect(await response.json()).toEqual({ id: ID, version: 1 }); // la respuesta no cambia
+      expect(response.headers.get("set-cookie")).toBeNull();
+      expect(insertWelcome).toHaveBeenCalledTimes(1);
+      const [gameId, message] = insertWelcome.mock.calls[0];
+      expect(gameId).toBe(ID);
+      expect(CHARACTER_IDS).toContain(message.character_id);
+      expect(message).toMatchObject({ version: 1, seq: 0, trigger: "ambient", reply_to_seq: null, source: "local" });
+      speakers.add(message.character_id);
+    }
+    expect(speakers.size).toBe(4); // con el azar del servidor, salen los cuatro
+    expect(create).toHaveBeenCalledWith(createGame([...CHARACTER_IDS])); // la partida, como siempre
+  });
+
+  it("IA contra IA: si falla guardar la bienvenida, la partida se crea igual (201) y se registra", async () => {
+    create.mockImplementation(async (state) => ({ id: ID, version: 1, state }));
+    insertWelcome.mockRejectedValue(new Error("BD caída"));
+    const response = await post("{}");
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ id: ID, version: 1 });
+    expect(logChatError).toHaveBeenCalledWith("bienvenida", expect.any(Error));
+  });
+
+  it("si falla crear la partida, no se intenta la bienvenida", async () => {
+    create.mockRejectedValue(new GameRepositoryError("database", "Error de base de datos al crear la partida", "42501"));
+    expect((await post("{}")).status).toBe(503);
+    expect(insertWelcome).not.toHaveBeenCalled();
   });
 
   it("modo humano: si falla guardar la bienvenida, la partida se crea igual (201 con asiento) y se registra", async () => {
@@ -62,7 +99,7 @@ describe("POST /api/games", () => {
       const response = await post(JSON.stringify({ mode: "human", color: "green" }));
       expect(response.status).toBe(201);
       expect(response.headers.get("set-cookie")).toContain("__Host-parchis_seat=");
-      expect(console.error).toHaveBeenCalled();
+      expect(logChatError).toHaveBeenCalledWith("bienvenida", expect.any(Error));
     } finally {
       vi.unstubAllEnvs();
     }

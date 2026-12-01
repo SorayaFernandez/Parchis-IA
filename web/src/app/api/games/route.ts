@@ -1,5 +1,6 @@
 // POST /api/games — crea una partida y la guarda en Supabase.
-// - Cuerpo vacío o `{}`: los cuatro personajes IA (exactamente como siempre). Respuesta 201: { id, version }.
+// - Cuerpo vacío o `{}`: los cuatro personajes IA. Respuesta 201: { id, version }. Al crearla, uno de los cuatro
+//   saluda en el chat (frase local, una sola vez; ver `lib/chat/welcome.ts`); si eso falla, se crea igual.
 // - `{ "mode": "human", "color": "pink" | "purple" | "green" | "blue" }`: el jugador humano con ese color contra
 //   los otros tres personajes (el del color elegido no participa). Respuesta 201: { id, version } y la cookie
 //   del asiento (`__Host-parchis_seat`, HttpOnly, Secure, SameSite=Strict), que sustituye a cualquier asiento
@@ -65,6 +66,7 @@ export async function POST(request: Request) {
   try {
     if (body.mode === "ai") {
       const game = await getGamesRepository().create(createGame([...CHARACTER_IDS]));
+      await postWelcome(game.id, game.state);
       return Response.json({ id: game.id, version: game.version }, { status: 201, headers: NO_STORE });
     }
 
@@ -87,7 +89,7 @@ export async function POST(request: Request) {
 }
 
 /**
- * Saludo de uno de los tres personajes al empezar (frase local: sin LLM ni Upstash). Se guarda antes de responder,
+ * Saludo de uno de los personajes que juegan al empezar (frase local: sin LLM ni Upstash). Se guarda antes de responder,
  * así la página de la partida ya lo trae. Nunca impide crear la partida: un fallo solo se registra.
  */
 async function postWelcome(gameId: string, state: Parameters<typeof chooseWelcome>[0]) {
