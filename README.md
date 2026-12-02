@@ -10,7 +10,6 @@
 [![Vercel](https://img.shields.io/badge/Vercel-AI_Gateway-000000?logo=vercel&logoColor=white)](https://vercel.com)
 
 - **Aplicación:** [parchis-gamma.vercel.app](https://parchis-gamma.vercel.app)
-- **Repositorio:** [github.com/SorayaFernandez/Parchis-IA](https://github.com/SorayaFernandez/Parchis-IA)
 
 ## Contenido
 
