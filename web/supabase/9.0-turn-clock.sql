@@ -1,7 +1,8 @@
 -- ═══════════════════════════════════════════════════════════════════════════════════════════
 -- Parchís IA · Modo «Jugador humano contra tres personajes IA» · Plazo de 60 s del turno humano
--- PROPUESTA. NO se ha ejecutado en Supabase: requiere aprobación. Sin esta función, el servidor no
--- juega nunca por el humano (falla cerrado) y todo funciona como antes.
+-- INSTALADA en Supabase (la base es la misma para Preview y Production). Idempotente: volver a aplicar
+-- este archivo solo la sustituye por la misma definición. Sin esta función, el servidor no juega nunca
+-- por el humano (falla cerrado) y todo funciona como antes.
 --
 -- Por qué hace falta: el plazo se cuenta desde `updated_at` de la versión actual (lo fija
 -- `games_guard` con `now()` al crear la partida y al confirmar cada acción; las reservas y

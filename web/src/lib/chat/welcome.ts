@@ -24,7 +24,7 @@ export const WELCOME_LINES: Readonly<Record<string, readonly string[]>> = {
     "¡Mucha suerte a todos! La vais a necesitar.",
     "¡Venga, a jugar! Que gane el mejor.",
     "¡Empezamos! Hoy vengo con ganas.",
-    "¡A ver quién se lleva esta!",
+    "¡A ver quién gana esta partida!",
   ],
   "ai-purple": [
     "Les deseo una buena partida.",
