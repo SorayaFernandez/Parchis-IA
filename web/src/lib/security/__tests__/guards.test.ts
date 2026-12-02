@@ -49,6 +49,7 @@ afterAll(() => vi.unstubAllEnvs());
 const { POST: createGameRoute } = await import("@/app/api/games/route");
 const { GET: getGameRoute } = await import("@/app/api/games/[id]/route");
 const { POST: advanceRoute } = await import("@/app/api/games/[id]/advance/route");
+const { POST: actionsRoute } = await import("@/app/api/games/[id]/actions/route");
 const { guardAdvance } = await import("../guards");
 const { createFakeLimiter } = await import("./fakeLimiter");
 
@@ -112,6 +113,21 @@ describe("límites por endpoint (con el adaptador de Upstash)", () => {
     providerDown = true;
     expect((await advance1("203.0.113.7", GAME_A)).status).toBe(409);
     expect(advanceGame).toHaveBeenCalledTimes(1);
+  });
+
+  it("actions (jugador humano): 120/min por IP + partida, antes de comprobar el asiento; fail-open", async () => {
+    vi.stubEnv("GAME_SEAT_SECRET", "k".repeat(64));
+    const action1 = (ip: string, id: string) =>
+      actionsRoute(req(`/api/games/${id}/actions`, ip, '{"expectedVersion":1,"action":{"type":"roll"}}'), { params: Promise.resolve({ id }) });
+    for (let i = 0; i < 120; i++) expect((await action1("203.0.113.7", GAME_A)).status).toBe(403); // sin asiento
+    const limited = await action1("203.0.113.7", GAME_A);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeTruthy();
+    expect((await action1("203.0.113.7", GAME_B)).status).toBe(403); // otra partida: su propio cupo
+    expect((await action1("198.51.100.2", GAME_A)).status).toBe(403);
+    providerDown = true;
+    expect((await action1("203.0.113.7", GAME_A)).status).toBe(403); // proveedor caído: se deja pasar
+    vi.stubEnv("GAME_SEAT_SECRET", undefined); // solo esta variable: el resto del entorno de la prueba sigue
   });
 
   it("GET /api/games/[id]: límite suave de 120/min por IP; con el proveedor caído se deja pasar", async () => {

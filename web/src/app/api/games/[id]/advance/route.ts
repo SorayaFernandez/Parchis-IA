@@ -1,7 +1,10 @@
 // POST /api/games/[id]/advance — aplica UNA acción (tirar o mover) del personaje en turno.
 // Cuerpo: { "expectedVersion": <versión que tiene el cliente> }.
-// 200: { id, version, status, winner, action, events, state }. El dado se genera aquí, en el servidor.
-// 409 (sin cambios en la partida): version_conflict | turn_in_progress | game_finished | lease_expired.
+// 200: { id, version, status, winner, action, events, state } y, si la nueva versión es turno del jugador humano,
+// `turnTimer` ({ deadline, serverTime, limitMs }). El dado se genera aquí, en el servidor.
+// 409 (sin cambios en la partida): version_conflict | turn_in_progress | game_finished | lease_expired |
+// awaiting_human (le toca al jugador humano y su plazo de 60 s no ha vencido; con `turnTimer` si se conoce).
+// Si el plazo del humano ha vencido (hora de PostgreSQL), se juega por él con la estrategia local (200).
 
 import { randomInt, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -15,6 +18,8 @@ import { createLimitedMoveQuota, type MoveQuota } from "@/lib/game/moveSelector/
 import { getGatewayLimiter } from "@/lib/llm/gatewayLimiter";
 import { logLlmTrace } from "@/lib/llm/trace";
 import { getGamesRepository } from "@/lib/game/repository";
+import { logTurnClockError } from "@/lib/game/turnClockLog";
+import { timerAfterCommit } from "@/lib/game/turnTimer";
 import { NO_STORE, errorResponse, handleRouteError } from "@/lib/http/responses";
 import { guardAdvance } from "@/lib/security/guards";
 import { checkSameOriginJsonPost } from "@/lib/security/sameOrigin";
@@ -96,6 +101,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
       onMoveFallback: (reason) => {
         if (reason !== "fallo del selector") logMoveError("estrategia local", Object.assign(new Error(reason), { name: reason }));
       },
+      onTurnClockError: (error) => logTurnClockError(error),
     });
 
     switch (result.kind) {
@@ -105,8 +111,10 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
         // que comentar, se procesa la cola después de responder: el avance nunca lo espera. Las
         // versiones sin nada que comentar esperan al siguiente lote (no hace falta otra ejecución).
         if (isChatCandidate(events, game.version)) scheduleDrain(game.id);
+        // Si ahora le toca al humano, el plazo de su fase (solo en partidas con humano; las demás, sin cambios).
+        const turnTimer = timerAfterCommit(game);
         return Response.json(
-          { id: game.id, version: game.version, status: game.status, winner: game.winner, action, events, state: game.state },
+          { id: game.id, version: game.version, status: game.status, winner: game.winner, action, events, state: game.state, ...(turnTimer ? { turnTimer } : {}) },
           { headers: NO_STORE },
         );
       }
@@ -120,6 +128,16 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
         return conflict("turn_in_progress", "Otro proceso está resolviendo este turno.");
       case "lease_expired":
         return conflict("lease_expired", "La reserva del turno caducó; no se ha guardado nada.");
+      case "awaiting_human":
+        // Le toca al jugador humano y su plazo no ha vencido: nadie juega por él. Sin cambiar nada. Con el plazo
+        // (si se conoce), para que el cliente vuelva a pedir el avance cuando venza.
+        return conflict("awaiting_human", "Es el turno del jugador.", result.version, result.timer ? { turnTimer: result.timer } : undefined);
+      case "not_your_turn":
+      case "illegal_action":
+      case "turn_expired":
+        // Solo los produce una acción humana (no este endpoint).
+        console.error("[POST /api/games/[id]/advance] resultado inesperado:", result.kind);
+        return errorResponse(500, "internal_error", "Error inesperado.");
     }
   } catch (error) {
     if (error instanceof EngineRejectedActionError) {
@@ -131,9 +149,9 @@ export async function POST(request: Request, ctx: RouteContext<"/api/games/[id]/
 }
 
 /** 409 con la versión actual cuando se conoce (para que el cliente se sincronice). */
-function conflict(code: string, message: string, currentVersion?: number): Response {
+function conflict(code: string, message: string, currentVersion?: number, extra?: Record<string, unknown>): Response {
   return Response.json(
-    { error: { code, message }, ...(currentVersion === undefined ? {} : { currentVersion }) },
+    { error: { code, message }, ...(currentVersion === undefined ? {} : { currentVersion }), ...extra },
     { status: 409, headers: NO_STORE },
   );
 }

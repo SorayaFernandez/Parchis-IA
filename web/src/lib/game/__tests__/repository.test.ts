@@ -144,3 +144,43 @@ describe("repositorio de partidas", () => {
     );
   });
 });
+
+describe("repositorio: plazo del turno (game_turn_clock)", () => {
+  function rpcClient(result: { data: unknown; error: { code: string; message: string } | null }) {
+    const calls: unknown[][] = [];
+    const client = { rpc: async (...args: unknown[]) => (calls.push(args), result) };
+    return { client: client as unknown as SupabaseClient, calls };
+  }
+  const row = {
+    game_version: 7,
+    deadline: "2026-12-01T10:01:00.123456+00:00",
+    db_now: "2026-12-01T10:00:30+00:00",
+    expired: false,
+  };
+
+  it("llama a la función con el id, la versión y el plazo, y devuelve la hora y el vencimiento de PostgreSQL", async () => {
+    const { client, calls } = rpcClient({ data: [row], error: null });
+    expect(await createGamesRepository(client).turnClock(ID, 7, 60_000)).toEqual({
+      version: 7,
+      deadline: row.deadline,
+      serverTime: row.db_now,
+      expired: false,
+    });
+    expect(calls).toEqual([["game_turn_clock", { p_game: ID, p_version: 7, p_limit_ms: 60_000 }]]);
+  });
+
+  it("sin filas → null; id no válido → null sin llamar; datos raros → invalid_data; función ausente → database", async () => {
+    expect(await createGamesRepository(rpcClient({ data: [], error: null }).client).turnClock(ID, 7, 60_000)).toBeNull();
+    const unused = rpcClient({ data: [row], error: null });
+    expect(await createGamesRepository(unused.client).turnClock("no-uuid", 7, 60_000)).toBeNull();
+    expect(unused.calls).toHaveLength(0);
+    for (const data of [[{ ...row, expired: "no" }], [row, row], null]) {
+      await expect(createGamesRepository(rpcClient({ data, error: null }).client).turnClock(ID, 7, 60_000)).rejects.toMatchObject({ kind: "invalid_data" });
+    }
+    const missing = rpcClient({ data: null, error: { code: "PGRST202", message: "Could not find the function" } });
+    const error = await createGamesRepository(missing.client).turnClock(ID, 7, 60_000).catch((e) => e);
+    expect(error).toBeInstanceOf(GameRepositoryError);
+    expect(error).toMatchObject({ kind: "database", code: "PGRST202" });
+    expect(error.message).not.toContain("Could not find");
+  });
+});

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createGame, type GameEvent } from "@/lib/engine";
 import { CHARACTER_IDS } from "@/lib/game/characters";
+import { createHumanMatch } from "@/lib/game/match";
 import type { AdvanceDeps, AdvanceResult } from "@/lib/game/advance";
 
 vi.mock("server-only", () => ({}));
@@ -106,6 +107,7 @@ describe("POST /api/games/[id]/advance", () => {
       [{ kind: "version_conflict", currentVersion: 9 }, 409, "version_conflict", 9],
       [{ kind: "turn_in_progress" }, 409, "turn_in_progress", undefined],
       [{ kind: "lease_expired" }, 409, "lease_expired", undefined],
+      [{ kind: "awaiting_human", version: 12 }, 409, "awaiting_human", 12],
     ];
     for (const [result, status, code, currentVersion] of cases) {
       advanceGame.mockResolvedValueOnce(result);
@@ -116,6 +118,32 @@ describe("POST /api/games/[id]/advance", () => {
       expect(body.error.code).toBe(code);
       expect(body.currentVersion).toBe(currentVersion);
     }
+  });
+
+  it("plazo del turno humano: 409 awaiting_human con turnTimer si se conoce; 200 con turnTimer si ahora le toca al humano", async () => {
+    const turnTimer = { deadline: "2026-12-01T10:01:00.000Z", serverTime: "2026-12-01T10:00:30.000Z", limitMs: 60_000 };
+    advanceGame.mockResolvedValueOnce({ kind: "awaiting_human", version: 4, timer: turnTimer });
+    const waiting = await post('{"expectedVersion":4}');
+    expect(waiting.status).toBe(409);
+    expect(await waiting.json()).toEqual({ error: { code: "awaiting_human", message: "Es el turno del jugador." }, currentVersion: 4, turnTimer });
+
+    // Sin plazo conocido (reloj de PostgreSQL no disponible): la respuesta de siempre.
+    advanceGame.mockResolvedValueOnce({ kind: "awaiting_human", version: 4 });
+    expect(await (await post('{"expectedVersion":4}')).json()).toEqual({ error: { code: "awaiting_human", message: "Es el turno del jugador." }, currentVersion: 4 });
+
+    // La IA confirma y ahora le toca al humano: plazo de 60 s desde la confirmación (hora de PostgreSQL).
+    const state = createHumanMatch("pink");
+    advanceGame.mockResolvedValueOnce({
+      kind: "advanced",
+      action: { type: "roll", playerId: "ai-green", value: 2 },
+      events: [{ type: "dice_rolled", playerId: "ai-green", value: 2 }],
+      game: { id: ID, version: 9, status: "playing", winner: null, state, updatedAt: "2026-12-01T10:00:00.250+00:00" } as never,
+    });
+    const body = await (await post('{"expectedVersion":8}')).json();
+    expect(body.turnTimer).toEqual({ deadline: "2026-12-01T10:01:00.250Z", serverTime: "2026-12-01T10:00:00.250Z", limitMs: 60_000 });
+
+    // El registro de los fallos del reloj llega a advanceGame.
+    expect(typeof advanceGame.mock.calls[0][2].onTurnClockError).toBe("function");
   });
 
   it("errores internos: 500 si el motor rechaza la acción, 503 si falla la BD; sin detalles", async () => {

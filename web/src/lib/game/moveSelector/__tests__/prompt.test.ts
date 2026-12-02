@@ -3,6 +3,7 @@ import { setup } from "@/lib/engine/__tests__/helpers";
 import type { GameState } from "@/lib/engine";
 import { chooseMove } from "@/lib/game/ai";
 import { CHARACTER_IDS, CHARACTERS } from "@/lib/game/characters";
+import { matchPlayerIds } from "@/lib/game/match";
 import { buildMoveDecision } from "../options";
 import { buildMovePrompt, describeStrategy } from "../prompt";
 import { getStrategy } from "@/lib/game/characters";
@@ -96,5 +97,47 @@ describe("buildMovePrompt", () => {
 
   it("describeStrategy: perfil neutro y personaje desconocido", () => {
     expect(describeStrategy(getStrategy("desconocido"))).toBe("Juegas equilibrado, sin preferencias especiales.");
+  });
+});
+
+describe("buildMovePrompt con el jugador humano (modo «tú contra tres»)", () => {
+  // Las mismas fichas que en la partida entre personajes, pero el azul lo juega el humano (Chispa no participa).
+  const humanState = (): GameState => ({ ...setup({ pink: [20, 30, -1, -1], blue: [6, -1, -1, -1] }, matchPlayerIds("blue")), turn: BRAVA.id, dice: 3 });
+  const aiState = (): GameState => ({ ...setup({ pink: [20, 30, -1, -1], blue: [6, -1, -1, -1] }, CHARACTER_IDS), turn: BRAVA.id, dice: 3 });
+  const build = (state: GameState) => {
+    const decision = buildMoveDecision(state)!;
+    const [system, user] = buildMovePrompt(state, decision);
+    return { decision, system: system.content, user: user.content, json: JSON.parse(user.content.split("\n")[1]) };
+  };
+
+  it("el humano aparece como «Tú», rival y con su color; nunca su id interno", () => {
+    const { system, user, json, decision } = build(humanState());
+    expect(`${system}\n${user}`).not.toMatch(/\bhuman\b|ai-[a-z]+/);
+    expect(system).toContain("Uno de tus rivales es una persona: en los datos aparece como «Tú» (humano: true). No eres tú: es un rival más.");
+    const you = json.jugadores.find((p: { nombre: string }) => p.nombre === "Tú");
+    expect(you).toMatchObject({ nombre: "Tú", humano: true, color: "azul", enCasa: 3, enRecorrido: 1 });
+    expect(you).not.toHaveProperty("tu"); // «tu» marca a quien decide (Brava), no al humano
+    expect(json.jugadores.find((p: { tu?: boolean }) => p.tu)?.nombre).toBe("Brava");
+    // La captura de su ficha se nombra igual («Tú»).
+    const capture = decision.options.find((o) => o.facts.captura)!;
+    expect(json.opciones.find((o: { id: string }) => o.id === capture.id).captura).toBe("Tú");
+  });
+
+  it("los hechos, las opciones y la elección local son los mismos que con un personaje en su lugar (la estrategia no cambia)", () => {
+    const human = build(humanState());
+    const ai = build(aiState());
+    expect(human.decision.options.map((o) => ({ ...o, facts: { ...o.facts, captura: o.facts.captura ? "x" : null } }))).toEqual(
+      ai.decision.options.map((o) => ({ ...o, facts: { ...o.facts, captura: o.facts.captura ? "x" : null } })),
+    );
+    expect(chooseMove(humanState(), human.decision.options.map((o) => o.pieceIndex))).toBe(chooseMove(aiState(), ai.decision.options.map((o) => o.pieceIndex)));
+  });
+
+  it("en las partidas entre personajes, el prompt no cambia (sin «Tú», «humano» ni la línea nueva)", () => {
+    for (const c of CHARACTERS) {
+      const { system, user, json } = promptFor(c.id);
+      expect(system).not.toContain("Uno de tus rivales es una persona");
+      expect(user).not.toMatch(/"humano"|"nombre":"Tú"|"color"/);
+      expect(json.jugadores.map((p: { nombre: string }) => p.nombre).sort()).toEqual(CHARACTERS.map((x) => x.name).sort());
+    }
   });
 });

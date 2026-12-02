@@ -4,6 +4,7 @@
 
 import type { GameState, PlayerId } from "@/lib/engine";
 import { CHARACTER_NAMES, getCharacter } from "@/lib/game/characters";
+import { isHumanPlayer } from "@/lib/game/match";
 import { CHAT_LIMITS } from "./config";
 import type { Random, Utterance } from "./director";
 import type { ChatSource } from "./schemas";
@@ -77,6 +78,32 @@ export interface ChatWriter {
 
 const nameOf = (id: PlayerId) => CHARACTER_NAMES[id] ?? id;
 
+/**
+ * Apelativos con género: con el jugador humano (no se sabe si es él o ella) no se usa ninguna frase que los lleve.
+ * «cariño», «hijos» y los neutros sí valen.
+ */
+const GENDERED_WORDS =
+  /(?<![\p{L}])(?:hij[oa]|hijit[oa]|niñ[oa]|niñit[oa]|guap[oa]|maj[oa]|chiquill[oa]|querid[oa]|chaval[a]?|campe[oó]na?|rey|reina|lanzad[oa]|perdid[oa]|confiad[oa]|list[oa])(?![\p{L}])/iu;
+
+/**
+ * `{rival}` cuando el rival es el jugador humano (modo «tú contra tres»). Se le habla de tú, como en la mesa: el
+ * nombre del rival en vocativo desaparece («¡Te comí, {rival}! A casa.» → «¡Te comí! A casa.»; «{rival}, cariño,
+ * pierdes el turno.» → «Cariño, pierdes el turno.»). Nunca se escribe «Tú» como si fuera un nombre ni el id interno.
+ * Si la frase lo nombra de otra forma (en tercera persona: «{rival} va muy rápido») o lleva un apelativo con
+ * género, `null`: el escritor elige otra frase del mismo tipo (o calla).
+ */
+export function addressHuman(template: string): string | null {
+  const text = template
+    // «…, {rival}, …» → «…, …»
+    .replace(/,\s*\{rival\},\s*/g, ", ")
+    // «…, {rival}!» / «…, {rival}.» / «…, {rival}?» / «…, {rival}…» / final → sin el vocativo
+    .replace(/,\s*\{rival\}(?=\s*(?:[.!?…:;]|$))/g, "")
+    // Al principio (o tras «¡», «¿» o el final de otra frase): «{rival}, te has pasado» → «Te has pasado»
+    .replace(/(^|[¡¿]|[.!?…]\s+)\{rival\},\s*(\p{L})/gu, (_, before: string, letter: string) => `${before}${letter.toUpperCase()}`);
+  if (text.includes("{rival}")) return null;
+  return text.replace(/\s{2,}/g, " ").trim();
+}
+
 const NUMBER_WORDS = ["cero", "una", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez"];
 
 /** Número en palabras para las frases ("dos", "tres"…; en cifras a partir de 11). */
@@ -84,7 +111,7 @@ export const countWord = (n: number) => NUMBER_WORDS[n] ?? String(n);
 
 /**
  * Rellena una frase. Marcadores:
- * - `{rival}`: nombre del otro personaje.
+ * - `{rival}`: nombre del otro personaje; si es el jugador humano, se le habla de tú (ver `addressHuman`).
  * - `{count}` / `{Count}`: número real de capturas de la racha, en palabras (con mayúscula inicial).
  * - `{ritmo}`: "seguidas" si lo fueron todas; si no, "en poco tiempo".
  * Devuelve `null` si a la frase le falta algún dato (no se inventa nada).
@@ -93,7 +120,13 @@ export function renderLine(template: string, utterance: Pick<Utterance, "rival" 
   let text = template;
   if (text.includes("{rival}")) {
     if (!utterance.rival) return null;
-    text = text.replaceAll("{rival}", nameOf(utterance.rival));
+    if (isHumanPlayer(utterance.rival)) {
+      const addressed = addressHuman(text);
+      if (addressed === null) return null;
+      text = addressed;
+    } else {
+      text = text.replaceAll("{rival}", nameOf(utterance.rival));
+    }
   }
   if (/\{(count|Count|ritmo)\}/.test(text)) {
     if (!utterance.streak) return null;
@@ -103,6 +136,8 @@ export function renderLine(template: string, utterance: Pick<Utterance, "rival" 
       .replaceAll("{count}", word)
       .replaceAll("{ritmo}", utterance.streak.consecutive ? "seguidas" : "en poco tiempo");
   }
+  // Con el jugador humano de rival, nada de apelativos con género (no se sabe si es él o ella).
+  if (utterance.rival && isHumanPlayer(utterance.rival) && GENDERED_WORDS.test(text)) return null;
   return text;
 }
 

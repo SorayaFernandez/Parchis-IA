@@ -14,18 +14,29 @@ interface ParchisBoardProps {
   movingKey?: string | null;
   /** Duración de la transición hasta la posición actual (la del fotograma en curso). */
   transitionMs?: number;
+  /**
+   * Jugador humano: fichas que puede elegir ahora (índices de `selectablePlayerId`) y qué hacer al elegir una.
+   * Solo esas fichas son botones; las demás (y las de los personajes) siguen siendo solo un dibujo.
+   */
+  selectablePieces?: readonly number[];
+  selectablePlayerId?: string;
+  onSelectPiece?: (pieceIndex: number) => void;
   className?: string;
 }
 
 /**
- * Tablero de solo lectura: dibuja el estado que recibe. No contiene reglas ni estado propio,
- * así que funciona como Server Component o dentro de un Client Component.
+ * Tablero: dibuja el estado que recibe. No contiene reglas ni estado propio, así que funciona como Server
+ * Component o dentro de un Client Component. Solo con `onSelectPiece` (jugador humano, en un Client Component)
+ * las fichas indicadas en `selectablePieces` se pueden elegir; sin él, es de solo lectura como siempre.
  */
 export function ParchisBoard({
   state,
   highlightedPieces = [],
   movingKey = null,
   transitionMs = 300,
+  selectablePieces = [],
+  selectablePlayerId,
+  onSelectPiece,
   className,
 }: ParchisBoardProps) {
   const pieces = layoutPieces(state, { movingKey });
@@ -47,6 +58,11 @@ export function ParchisBoard({
             transitionMs={transitionMs}
             highlighted={
               piece.playerId === state.turn && highlightedPieces.includes(piece.pieceIndex)
+            }
+            onSelect={
+              onSelectPiece && piece.playerId === selectablePlayerId && selectablePieces.includes(piece.pieceIndex)
+                ? () => onSelectPiece(piece.pieceIndex)
+                : undefined
             }
           />
         ))}

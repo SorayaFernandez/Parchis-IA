@@ -11,7 +11,7 @@ import { Redis } from "@upstash/redis";
 import { z } from "zod";
 import { NO_STORE } from "@/lib/http/responses";
 
-export type RuleName = "create" | "advanceGame" | "advanceIp" | "read";
+export type RuleName = "create" | "advanceGame" | "advanceIp" | "action" | "read";
 
 export interface RateLimitRule {
   name: RuleName;
@@ -40,6 +40,12 @@ export const DEFAULT_RULES: Readonly<Record<RuleName, RateLimitRule>> = {
   advanceGame: { name: "advanceGame", limit: 180, windowSec: 60, failMode: "open" },
   /** POST /api/games/[id]/advance, por IP en todas las partidas (un script contra muchas partidas). */
   advanceIp: { name: "advanceIp", limit: 600, windowSec: 60, failMode: "open" },
+  /**
+   * POST /api/games/[id]/actions (acciones del jugador humano), por IP + partida. Una persona hace como mucho
+   * unas pocas acciones por segundo (tirar, mover, bonus); 120/min deja margen para reintentos y dos pestañas.
+   * Abierto si el proveedor falla, como el avance: la reserva y la versión ya impiden repetir una acción.
+   */
+  action: { name: "action", limit: 120, windowSec: 60, failMode: "open" },
   /** GET /api/games/[id] y la página /partida/[id], por IP. Se usan al abrir y al resincronizar. */
   read: { name: "read", limit: 120, windowSec: 60, failMode: "open" },
 };
@@ -48,6 +54,7 @@ const ENV_NAMES: Record<RuleName, string> = {
   create: "RATE_LIMIT_CREATE",
   advanceGame: "RATE_LIMIT_ADVANCE_GAME",
   advanceIp: "RATE_LIMIT_ADVANCE_IP",
+  action: "RATE_LIMIT_ACTION",
   read: "RATE_LIMIT_READ",
 };
 

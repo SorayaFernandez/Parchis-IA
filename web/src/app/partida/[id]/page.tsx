@@ -7,6 +7,7 @@ import { GameScreen } from "@/components/game/GameScreen";
 import { GameLoading } from "@/components/game/GameStatus";
 import { loadChatMessages } from "@/lib/chat/load";
 import { loadGame } from "@/lib/game/load";
+import { headersHaveSeat } from "@/lib/game/seat";
 import { checkRead } from "@/lib/security/guards";
 
 export const metadata: Metadata = {
@@ -36,10 +37,14 @@ async function GameLoader({ params }: { params: Promise<{ id: string }> }) {
   }
   // Partida y últimos mensajes del chat en paralelo; si el chat falla, la partida se muestra igual.
   const [result, chat] = await Promise.all([loadGame(id), loadChatMessages(id)]);
-  return <GameScreen result={result} messages={chat.messages} chatPending={chat.pending} />;
+  // ¿Trae la petición el asiento del jugador humano de ESTA partida? Se verifica aquí (firma, partida y
+  // caducidad); el token nunca llega al navegador. Con SameSite=Strict, al llegar desde un enlace de otro sitio
+  // (o al recargar esa pestaña) la cookie no viene: el navegador lo vuelve a comprobar con /api/games/[id]/seat.
+  const seated = headersHaveSeat(requestHeaders, id, process.env);
+  return <GameScreen result={result} messages={chat.messages} chatPending={chat.pending} seated={seated} />;
 }
 
-/** Partida en modo espectador: carga inicial en el servidor y, después, en directo (LiveGame). */
+/** Partida en modo espectador (o jugador, con su asiento): carga inicial en el servidor y, después, en directo (LiveGame). */
 export default function GamePage({ params }: PageProps<"/partida/[id]">) {
   return (
     // `dark`: el tablero es oscuro, así que los componentes de shadcn usan su tema oscuro.

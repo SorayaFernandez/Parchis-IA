@@ -94,7 +94,33 @@ export interface GamesRepository {
   commit(id: string, version: number, token: string, data: CommitData): Promise<StoredGame | null>;
   /** Libera la reserva de `token` si sigue siendo suya (no hace nada en otro caso). */
   release(id: string, token: string): Promise<void>;
+  /**
+   * Plazo de la fase actual según PostgreSQL (`game_turn_clock`, `9.0-turn-clock.sql`): versión actual,
+   * vencimiento (`updated_at + limitMs`), hora de PostgreSQL y si ha vencido (comparado en PostgreSQL, y solo
+   * si la versión actual es `version`). `null` si la partida no existe. Lanza `GameRepositoryError` si la
+   * función no está disponible.
+   */
+  turnClock(id: string, version: number, limitMs: number): Promise<TurnClock | null>;
 }
+
+/** Plazo de la fase actual de una partida, con la hora de PostgreSQL. Marcas de tiempo tal como las da la BD. */
+export interface TurnClock {
+  version: number;
+  deadline: string;
+  serverTime: string;
+  expired: boolean;
+}
+
+const TurnClockRowsSchema = z
+  .array(
+    z.object({
+      game_version: z.number().int().min(1),
+      deadline: z.string().min(1),
+      db_now: z.string().min(1),
+      expired: z.boolean(),
+    }),
+  )
+  .max(1);
 
 /** Repositorio sobre un cliente concreto (permite inyectar otro en pruebas). */
 export function createGamesRepository(client: SupabaseClient): GamesRepository {
@@ -171,6 +197,22 @@ export function createGamesRepository(client: SupabaseClient): GamesRepository {
     async release(id, token) {
       const { error } = await client.from(TABLE).update({ lock_token: null }).eq("id", id).eq("lock_token", token);
       if (error) throw databaseError("liberar la reserva", error);
+    },
+
+    async turnClock(id, version, limitMs) {
+      if (!z.uuid().safeParse(id).success) return null;
+      const { data, error } = await client.rpc("game_turn_clock", { p_game: id, p_version: version, p_limit_ms: limitMs });
+      if (error) throw databaseError("leer el plazo del turno", error);
+      const rows = TurnClockRowsSchema.safeParse(data);
+      if (!rows.success) throw new GameRepositoryError("invalid_data", "Plazo del turno no válido");
+      const row = rows.data[0];
+      if (!row) return null;
+      return {
+        version: row.game_version,
+        deadline: row.deadline,
+        serverTime: row.db_now,
+        expired: row.expired,
+      };
     },
   };
 }

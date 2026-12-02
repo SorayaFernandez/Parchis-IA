@@ -24,7 +24,9 @@ const tick = async () => {
 
 export function createMemoryRepository(clock = { now: 0 }) {
   const rows = new Map<string, Row>();
-  const calls = { get: 0, claim: 0, commit: 0, release: 0 };
+  const calls = { get: 0, claim: 0, commit: 0, release: 0, turnClock: 0 };
+  /** Simula que `game_turn_clock` no existe (SQL sin aplicar) o falla. */
+  const failures = { turnClock: false };
   let nextId = 1;
 
   const snapshot = (row: Row): StoredGame => structuredClone({
@@ -89,7 +91,24 @@ export function createMemoryRepository(clock = { now: 0 }) {
         row.processingUntil = null;
       }
     },
+
+    // Como `game_turn_clock`: plazo desde `updated_at` de la versión actual, comparado con el reloj de la "BD" y
+    // solo vencido si la versión actual es la pedida.
+    async turnClock(id, version, limitMs) {
+      calls.turnClock++;
+      await tick();
+      if (failures.turnClock) throw Object.assign(new Error("Could not find the function public.game_turn_clock"), { code: "PGRST202" });
+      const row = rows.get(id);
+      if (!row) return null;
+      const started = Date.parse(row.game.updatedAt);
+      return {
+        version: row.game.version,
+        deadline: new Date(started + limitMs).toISOString(),
+        serverTime: new Date(clock.now).toISOString(),
+        expired: row.game.version === version && clock.now >= started + limitMs,
+      };
+    },
   };
 
-  return { repository, rows, calls, clock };
+  return { repository, rows, calls, clock, failures };
 }

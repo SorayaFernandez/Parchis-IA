@@ -6,21 +6,27 @@ import type { GameResponse } from "@/lib/game/api";
 import { GameView } from "./GameView";
 import { useLiveChat } from "./useLiveChat";
 import { useLiveGame } from "./useLiveGame";
+import { usePlayer } from "./usePlayer";
 
 /**
  * Partida en directo. Recibe la partida leída en el servidor (el HTML inicial ya la trae) y,
  * mientras está montada, la hace avanzar y la mantiene sincronizada con Realtime.
+ * Con jugador humano, además, sus controles (si quien mira tiene el asiento) o el modo espectador.
  */
 export function LiveGame({
   initial,
   initialMessages,
   chatPending = false,
+  seated = false,
 }: {
   initial: GameResponse;
   initialMessages: readonly ChatMessage[];
   chatPending?: boolean;
+  /** El servidor ha verificado el asiento del jugador humano de esta partida en la carga inicial. */
+  seated?: boolean;
 }) {
-  const { view, frame } = useLiveGame(initial);
+  const { view, frame, act, currentVersion, visible, now } = useLiveGame(initial);
+  const player = usePlayer({ initial, seated, view, act, currentVersion, visible, now });
   const { display } = view;
   // Chat: solo mensajes de versiones que el tablero ya ha terminado de dibujar.
   // Activo si la partida está en curso o si, ya terminada, quedan versiones del chat por procesar.
@@ -45,6 +51,7 @@ export function LiveGame({
         connection: view.connection,
       }}
       chat={chat}
+      player={player}
     />
   );
 }

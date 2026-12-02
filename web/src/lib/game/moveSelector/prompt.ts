@@ -6,6 +6,8 @@
 
 import type { GameState, PlayerId } from "@/lib/engine";
 import { getCharacter, getStrategy, type StrategyCriterion, type StrategyProfile } from "@/lib/game/characters";
+import { COLOR_LABEL } from "@/lib/board/geometry";
+import { HUMAN_NAME, isHumanMatch, isHumanPlayer } from "@/lib/game/match";
 import { getPlayerSummaries } from "@/lib/hud/summary";
 import type { MoveDecision, MoveFacts, PositionFact } from "./options";
 
@@ -47,7 +49,9 @@ export function describeStrategy(strategy: StrategyProfile): string {
   return parts.length > 0 ? parts.join(" ") : "Juegas equilibrado, sin preferencias especiales.";
 }
 
-const nameOf = (id: PlayerId) => getCharacter(id)?.name ?? id;
+// Personajes por su nombre y el jugador humano como «Tú» (nunca su id interno). En las partidas entre personajes,
+// igual que siempre.
+const nameOf = (id: PlayerId) => getCharacter(id)?.name ?? (isHumanPlayer(id) ? HUMAN_NAME : id);
 
 function position(p: PositionFact): string {
   switch (p.zone) {
@@ -102,11 +106,17 @@ export function buildMovePrompt(state: GameState, decision: MoveDecision): MoveP
     '- Responde solo con un objeto JSON con este formato: {"choice":"<identificador>"}, poniendo en lugar de <identificador> la letra de la opción elegida, sin texto, explicaciones ni Markdown.',
     "- Elige la opción que mejor encaje con tu forma de jugar y con la situación.",
     "Significado de los datos: «amenazas» son las fichas rivales que podrían comerte esa ficha en su próxima tirada; «presas», las fichas rivales que esa ficha podría comer en tu siguiente tirada; «avance», las casillas que avanza. Las capturas, la meta, las barreras y los bonus son los que se producen al hacer ese movimiento.",
+    // Solo en las partidas con jugador humano (en las de cuatro personajes, el prompt no cambia).
+    ...(isHumanMatch(state)
+      ? [`Uno de tus rivales es una persona: en los datos aparece como «${HUMAN_NAME}» (humano: true). No eres tú: es un rival más.`]
+      : []),
   ].join("\n");
 
   const players = getPlayerSummaries(state).map((p) => ({
     nombre: nameOf(p.id),
     ...(p.id === decision.playerId ? { tu: true } : {}),
+    // El jugador humano: que es una persona y su color (el resto de datos, como los de cualquier rival).
+    ...(isHumanPlayer(p.id) ? { humano: true, color: COLOR_LABEL[p.color] } : {}),
     enCasa: p.pieces.base,
     enRecorrido: p.pieces.track,
     enPasillo: p.pieces.final,
