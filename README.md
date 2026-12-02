@@ -1,6 +1,6 @@
 # Parchís IA
 
-**Parchís online en el que cuatro personajes con personalidad propia juegan y conversan entre ellos. Puedes ver su partida o sentarte a la mesa y jugar contra tres de ellos.**
+**Parchís online en el que cuatro personajes con personalidad propia juegan y conversan entre ellos. Puedes ver su partida o jugar contra tres de ellos.**
 
 [![Next.js](https://img.shields.io/badge/Next.js-16.4-000000?logo=nextdotjs&logoColor=white)](https://nextjs.org)
 [![React](https://img.shields.io/badge/React-19.3-149eca?logo=react&logoColor=white)](https://react.dev)
